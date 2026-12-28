@@ -3,9 +3,9 @@
 # Supports Linux (systemd) and macOS (launchd, Apple Silicon and Intel).
 # On Linux without systemd, offers to download the binary and example config to the current directory.
 #
-#   curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo sh
-#   wget -qO-  https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo sh
-#   curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo REPO=adresner/roon-site-bridge RSB_WEB_PORT=8080 sh
+#   curl -fsSL https://raw.githubusercontent.com/zfhxi/roon-site-bridge/main/install.sh | sudo sh
+#   wget -qO-  https://raw.githubusercontent.com/zfhxi/roon-site-bridge/main/install.sh | sudo sh
+#   curl -fsSL https://raw.githubusercontent.com/zfhxi/roon-site-bridge/main/install.sh | sudo REPO=adresner/roon-site-bridge RSB_WEB_PORT=8080 sh
 #
 # Run it again any time to update. To uninstall: ... | sudo sh -s uninstall
 # Agents (the machines at your other sites) are NOT installed with this: add the site in the hub's

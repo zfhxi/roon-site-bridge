@@ -34,11 +34,11 @@ Roon 通过本地广播和组播来发现设备，而这些数据包无法跨越
 
 1. 在 hub 机器（位于 Core 所在网络）上运行：
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo sh
+   curl -fsSL https://raw.githubusercontent.com/zfhxi/roon-site-bridge/main/install.sh | sudo sh
    ```
    如需通过环境变量指定 GitHub 仓库或 Web 管理端口（以下为默认值示例）：
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo REPO=adresner/roon-site-bridge RSB_WEB_PORT=8080 sh
+   curl -fsSL https://raw.githubusercontent.com/zfhxi/roon-site-bridge/main/install.sh | sudo REPO=adresner/roon-site-bridge RSB_WEB_PORT=8080 sh
    ```
    （没有 curl 可改用 `wget -qO- … | sudo sh`；已是 root 用户可省略 `sudo`，例如 `… | REPO=adresner/roon-site-bridge RSB_WEB_PORT=8080 sh`。）脚本会安装最新版本、自动查找你的 Core，并打印 Web 管理界面地址和初始密码。若在不支持 systemd 的 Linux 设备上运行，脚本会询问是否将 `roon-site-bridge` 与示例配置文件 `hub.example.json` 下载到当前目录，并给出手动初始化和启动 hub 的步骤。
 2. 打开 **http://HUB-IP:8080** （可通过 `RSB_WEB_PORT=8090` 更改端口，例如 `... | sudo RSB_WEB_PORT=8090 sh` 或运行时使用 `RSB_WEB_PORT=8090 roon-site-bridge`）。进入 **Settings** 检查 Core 设置；若需使用远端 AirPlay，请配置 **stand-in addresses（替身地址）**（见下文）。
@@ -137,7 +137,7 @@ Roon Ready 设备与已连接的客户端在建立连接后非常安静，空闲
 
 ## 回滚与卸载
 
-每次更新都会将旧版二进制文件保留为 `roon-site-bridge.prev`，每次配置变更也会在 `config-backups/` 目录保留备份。hub 重启期间替身地址转发不会中断，因此更新不会打断正在播放的 AirPlay。卸载（hub 或 agent 均适用）请运行：`curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo sh -s uninstall`。卸载时会自动保留配置文件备份至 `/root/roon-site-bridge-config.json`（Linux）或 `/var/root/roon-site-bridge-config.json`（macOS）。
+每次更新都会将旧版二进制文件保留为 `roon-site-bridge.prev`，每次配置变更也会在 `config-backups/` 目录保留备份。hub 重启期间替身地址转发不会中断，因此更新不会打断正在播放的 AirPlay。卸载（hub 或 agent 均适用）请运行：`curl -fsSL https://raw.githubusercontent.com/zfhxi/roon-site-bridge/main/install.sh | sudo sh -s uninstall`。卸载时会自动保留配置文件备份至 `/root/roon-site-bridge-config.json`（Linux）或 `/var/root/roon-site-bridge-config.json`（macOS）。
 
 ## 许可证
 

@@ -45,11 +45,11 @@ device over your VPN, as normal routed traffic. The bridge only carries discover
 
 1. On the hub box (on the Core's network):
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo sh
+   curl -fsSL https://raw.githubusercontent.com/zfhxi/roon-site-bridge/main/install.sh | sudo sh
    ```
    To specify the GitHub repository or web admin port via environment variables (defaults shown):
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo REPO=adresner/roon-site-bridge RSB_WEB_PORT=8080 sh
+   curl -fsSL https://raw.githubusercontent.com/zfhxi/roon-site-bridge/main/install.sh | sudo REPO=adresner/roon-site-bridge RSB_WEB_PORT=8080 sh
    ```
    (No curl: `wget -qO- … | sudo sh`. Already root: leave out `sudo`, e.g. `… | REPO=adresner/roon-site-bridge RSB_WEB_PORT=8080 sh`.) It installs the latest release,
    finds your Core, and prints the web admin address and password. On Linux machines without systemd,
@@ -185,7 +185,7 @@ Roon Ready devices and connected apps are quiet once connected. Zero traffic is 
 
 Each update keeps the previous binary as `roon-site-bridge.prev`, and every config change keeps a copy
 in `config-backups/`. Stand-in forwarding is kept while the hub restarts, so updates don't interrupt
-AirPlay. To uninstall (hub or agent): `curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo sh -s uninstall`.
+AirPlay. To uninstall (hub or agent): `curl -fsSL https://raw.githubusercontent.com/zfhxi/roon-site-bridge/main/install.sh | sudo sh -s uninstall`.
 It keeps a copy of the config in `/root/roon-site-bridge-config.json` (Linux) or
 `/var/root/roon-site-bridge-config.json` (macOS).
 

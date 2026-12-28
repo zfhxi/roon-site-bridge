@@ -115,13 +115,13 @@ ping 192.168.2.50
 登录到位于 **Core 所在站点**的机器（第 3 步），粘贴并运行这一行命令：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/zfhxi/roon-site-bridge/main/install.sh | sudo sh
 ```
 
 如需通过环境变量指定 GitHub 仓库或 Web 管理端口（以下为默认值示例）：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo REPO=adresner/roon-site-bridge RSB_WEB_PORT=8080 sh
+curl -fsSL https://raw.githubusercontent.com/zfhxi/roon-site-bridge/main/install.sh | sudo REPO=adresner/roon-site-bridge RSB_WEB_PORT=8080 sh
 ```
 
 脚本会自动下载最新版本、校验完整性、查找你的 Roon Core 并启动服务。你会看到类似输出：
@@ -143,7 +143,7 @@ Hub interface eth0 (192.168.1.20, network 192.168.1.0/24). Looking for Roon Core
 | 如果看到以下提示 | 处理方式 |
 |---|---|
 | `sudo: command not found` | 当前已是 root 用户（Proxmox 容器中很常见）。去掉末尾的 `sudo` 重新执行：`… \| sh` |
-| `curl: command not found` | 改用 wget：`wget -qO- https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh \| sudo sh` |
+| `curl: command not found` | 改用 wget：`wget -qO- https://raw.githubusercontent.com/zfhxi/roon-site-bridge/main/install.sh \| sudo sh` |
 | `no Core answered` | 该机器与 Core 不在同一局域网，或 Roon Server 尚未启动。稍后可在 Web 管理界面中手动填写 Core IP。 |
 | `something already uses port 8080` | 本机 8080 端口已被其他程序占用。换一个端口重新运行，例如 `… \| sudo RSB_WEB_PORT=8090 sh`，或在 `config.json` 中设置 `RSB_WEB_PORT=8090` / `web_listen`。 |
 | `systemd is not available on this Linux machine` | 当前 Linux 设备（如 QNAP NAS、Alpine、OpenWrt 或容器）不支持 systemd。按提示输入 `y` 将 `roon-site-bridge` 与 `hub.example.json` 下载到当前目录，然后按屏幕输出步骤手动执行 `init` 并启动 Hub。 |
@@ -218,7 +218,7 @@ Hub interface eth0 (192.168.1.20, network 192.168.1.0/24). Looking for Roon Core
 在 Hub 及每台 Agent 上运行：
 
 ```
-curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo sh -s uninstall
+curl -fsSL https://raw.githubusercontent.com/zfhxi/roon-site-bridge/main/install.sh | sudo sh -s uninstall
 ```
 
 该命令会停止服务并移除全部程序文件，同时在 `/root/roon-site-bridge-config.json`（macOS 为 `/var/root/roon-site-bridge-config.json`）保留一份配置备份。
