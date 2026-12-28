@@ -237,18 +237,33 @@ curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/inst
 | 打不开 Web 管理界面 | 确认使用了 Hub 的 IP 和 8080 端口：`http://HUB-IP:8080`。在 Hub 上运行 `systemctl status roon-site-bridge` 检查服务状态。 |
 | 忘记管理员密码 | 在 Hub 上运行：`sudo /opt/roon-site-bridge/roon-site-bridge passwd -random`，命令会生成并打印一个新密码。 |
 
-**常用排查命令**（在 Hub 或 Agent 上执行；如果已是 root 可去掉 `sudo`）：
+**Hub 与 Agent 日常管理命令（启动、停止、重启、查看状态与日志）**（如已是 root 可去掉 `sudo`）：
 
-```
-# Linux (systemd)
-sudo /opt/roon-site-bridge/roon-site-bridge status      # 仅 Hub：查看站点、设备与最近通信时间
-sudo journalctl -u roon-site-bridge -n 100 --no-pager   # 查看最近 100 行日志
+```sh
+# Linux (systemd) — Hub 与 Agent 通用
+sudo systemctl start roon-site-bridge                   # 启动服务
+sudo systemctl stop roon-site-bridge                    # 停止服务
 sudo systemctl restart roon-site-bridge                 # 重启服务
+sudo systemctl status roon-site-bridge                  # 查看服务运行状态
+sudo journalctl -u roon-site-bridge -n 100 --no-pager   # 查看最近 100 行日志
+sudo journalctl -u roon-site-bridge -f                  # 实时跟踪日志
 
-# macOS (launchd)
-sudo /opt/roon-site-bridge/roon-site-bridge status      # 仅 Hub：查看站点、设备与最近通信时间
-tail -n 100 /var/log/roon-site-bridge.log               # 查看最近 100 行日志
-sudo launchctl kickstart -k system/com.roon-site-bridge # 重启服务
+# macOS (launchd) — Hub 与 Agent 通用
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.roon-site-bridge.plist  # 启动服务
+sudo launchctl bootout system/com.roon-site-bridge                                 # 停止服务
+sudo launchctl kickstart -k system/com.roon-site-bridge                            # 重启服务
+sudo launchctl print system/com.roon-site-bridge | grep -E "state =|pid ="         # 查看服务运行状态
+tail -n 100 /var/log/roon-site-bridge.log                                          # 查看最近 100 行日志
+tail -f /var/log/roon-site-bridge.log                                              # 实时跟踪日志
+
+# 不支持 systemd 的 Linux（当前目录手动运行）
+sudo nohup ./roon-site-bridge -config ./config.json > ./roon-site-bridge.log 2>&1 &  # 后台启动
+sudo pkill roon-site-bridge                                                          # 停止进程
+ps aux | grep roon-site-bridge                                                       # 查看进程状态
+tail -f ./roon-site-bridge.log                                                       # 实时跟踪日志
+
+# 查看 Hub 业务状态（站点、已共享设备与最近通信时间 — 仅 Hub）
+sudo /opt/roon-site-bridge/roon-site-bridge status
 ```
 
 **Roon 自身日志**会记录它忽略某设备的原因。在 `RoonServer/Logs/RoonServer_log.txt` 中搜索该设备的 IP 或名称：

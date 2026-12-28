@@ -12,6 +12,7 @@
 - [二、远端 macOS / iPhone 通过 Tailscale 接入](#二远端-macos--iphone-通过-tailscale-接入)
   - [Q3：iPhone 连上了 Tailscale 且与 Mac 在同一局域网，为什么能看到 Mac 音频却看不到 iPhone 音频？](#q3iphone-连上了-tailscale-且与-mac-在同一局域网为什么能看到-mac-音频却看不到-iphone-音频)
   - [Q4：在 macOS 上同机运行 Agent 与 Roon App 时有哪些注意事项？](#q4在-macos-上同机运行-agent-与-roon-app-时有哪些注意事项)
+  - [Q5：站点显示 `online` 且 `Core → site` 增长，但 `site → Core` 始终为 `0`、设备显示 `not on network`，是什么原因？](#q5站点显示-online-且-core--site-增长但-site--core-始终为-0设备显示-not-on-network是什么原因)
 
 ---
 
@@ -158,3 +159,35 @@ sudo iptables -I INPUT 1 -i lo -s 100.64.0.0/10 -j ACCEPT
    - Agent 启动时会自动探测连接 Hub 所使用的本机可达 IP（例如 Tailscale `100.64.0.3`）并关联本机硬件 MAC，因此本机 Mac 无需手动填写 `VPN / reachable IP`，直接共享即可。
 3. **保持唤醒**
    - 当 Mac 用作远端 Agent 时，建议在 **系统设置 → 电池 / 能源** 中防止显示器关闭后自动休眠，避免 Agent 与音频连接中断。
+
+---
+
+### Q5：站点显示 `online` 且 `Core → site` 增长，但 `site → Core` 始终为 `0`、设备显示 `not on network`，是什么原因？
+
+#### 典型现象
+
+- 在 Hub 的 **Overview** 页面中，远端站点显示 `online` 且心跳正常刷新，`Core → site` 计数持续增加，但 `site → Core` 始终为 `0`，已共享设备的地址列显示 **`not on network`**、`Last heard` 显示 **`not yet`**。
+- 查看 Agent 日志（macOS 执行 `tail -n 50 /var/log/roon-site-bridge.log`，Linux 执行 `sudo journalctl -u roon-site-bridge -n 50 --no-pager`）可以看到：
+  - Agent 配置的 Hub 地址是局域网 IP（如 `hub 192.168.22.249:9005`），且日志中始终没有 `allowed: ...` 与 `found at ...`；
+  - 日志出现如下诊断警告：
+    ```text
+    WARNING: ignoring valid hub packet from 100.64.0.2 (configured hub is 192.168.22.249) — asymmetric VPN/Tailscale routing? Set hub_address to 100.64.0.2 in hub Settings and update this agent's config
+    no reply from hub 192.168.22.249:9005 after 30s since startup (check hub_address, VPN return path, keys, clocks)
+    ```
+
+#### 根本原因
+
+**Tailscale / 多网卡 VPN 下的非对称源 IP：**
+
+1. 当 Hub 未设置 `hub_address` 时，默认会把自己的局域网 IP（如 `192.168.22.249:9005`）写入 Agent 配置。
+2. Agent 通过 Tailscale 路由将心跳发往 `192.168.22.249:9005`（源 IP 为 `100.64.0.3`），Hub 正常收到并将站点标记为 **`online`**。
+3. 当 Hub 向 `100.64.0.3:9005` 回发配置（`TypeConfig`）和发现请求（`TypeDiscovery`）时，Hub 主机内核经 `tailscale0` 发出该 UDP 包，**源 IP 变成了 Hub 的 Tailscale IP（`100.64.0.2`）**，而非 `192.168.22.249`。
+4. Agent 仅接收来源 IP 与配置项 `hub`（`192.168.22.249`）一致的隧道包，因此丢弃了来自 `100.64.0.2` 的所有回包，导致 Agent 从未收到共享设备列表。
+
+#### 解决方案
+
+1. 打开 Hub Web 管理界面 → **Settings**，在 **Hub address**（`hub_address`）中填写 Hub 的 Tailscale IP（例如 `100.64.0.2`），点击 **Save & restart hub**。
+2. 更新 Agent 配置（二选一）：
+   - 在 **Sites** 页面重新复制该站点的一键安装命令，并在 Agent 机器上重新运行；或
+   - 手动将 Agent 机器 `/opt/roon-site-bridge/config.json` 中的 `"hub"` 改为 `"100.64.0.2:9005"`，然后重启 Agent（macOS：`sudo launchctl kickstart -k system/com.roon-site-bridge`；Linux：`sudo systemctl restart roon-site-bridge`）。
+3. 核对 Agent 日志中已出现 `allowed: ...` 和 `found at <Agent IP>`，且 Hub 的 **Overview** 页面已显示设备 IP 且 `site → Core` 开始增长。

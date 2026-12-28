@@ -449,18 +449,27 @@ else
 fi
 chmod 755 "$DIR/roon-site-bridge.new"
 "$DIR/roon-site-bridge.new" version >/dev/null || die "downloaded binary doesn't run"
-[ -f "$DIR/roon-site-bridge" ] && cp "$DIR/roon-site-bridge" "$DIR/roon-site-bridge.prev"
+HAD_PREV_BIN=0
+if [ -f "$DIR/roon-site-bridge" ]; then
+  cp "$DIR/roon-site-bridge" "$DIR/roon-site-bridge.prev"
+  HAD_PREV_BIN=1
+fi
 mv "$DIR/roon-site-bridge.new" "$DIR/roon-site-bridge"
 
 say "Writing config (interface $IFACE)"
 umask 077
 fetch "$HUB/agent/$SITE/config.json?t=$TOKEN&iface=$IFACE" "$DIR/config.json.new"
-[ -f "$DIR/config.json" ] && cp "$DIR/config.json" "$DIR/config.json.prev"
+HAD_PREV_CFG=0
+if [ -f "$DIR/config.json" ]; then
+  cp "$DIR/config.json" "$DIR/config.json.prev"
+  HAD_PREV_CFG=1
+fi
 mv "$DIR/config.json.new" "$DIR/config.json"
 
 if [ "$OS" = linux ]; then
   say "Installing systemd service"
-  cat > /etc/systemd/system/roon-site-bridge.service <<'UNIT'
+  SERVICE_FILE=/etc/systemd/system/roon-site-bridge.service
+  cat > "$SERVICE_FILE" <<'UNIT'
 {{.Unit}}UNIT
   systemctl daemon-reload
   systemctl enable roon-site-bridge >/dev/null 2>&1
@@ -469,19 +478,34 @@ if [ "$OS" = linux ]; then
   systemctl is-active --quiet roon-site-bridge || { journalctl -u roon-site-bridge -n 20 --no-pager; die "service failed to start"; }
 else
   say "Installing launchd daemon"
-  PLIST=/Library/LaunchDaemons/com.roon-site-bridge.plist
-  cat > "$PLIST" <<'PLISTEOF'
+  SERVICE_FILE=/Library/LaunchDaemons/com.roon-site-bridge.plist
+  cat > "$SERVICE_FILE" <<'PLISTEOF'
 {{.Plist}}PLISTEOF
-  chown root:wheel "$PLIST"
-  chmod 644 "$PLIST"
+  chown root:wheel "$SERVICE_FILE"
+  chmod 644 "$SERVICE_FILE"
   launchctl bootout system/com.roon-site-bridge 2>/dev/null || true
-  launchctl bootstrap system "$PLIST"
+  launchctl bootstrap system "$SERVICE_FILE"
   launchctl kickstart -k system/com.roon-site-bridge
   sleep 2
   launchctl print system/com.roon-site-bridge 2>/dev/null | grep -q "state = running" || { tail -n 20 /var/log/roon-site-bridge.log 2>/dev/null || true; die "service failed to start"; }
 fi
 say "Done: agent v$("$DIR/roon-site-bridge" version) for site {{.Site}} is running. Check the hub's web admin."
-say "Previous version (if any) kept as $DIR/roon-site-bridge.prev"
+echo
+say "Installed files:"
+echo "   - Binary:        $DIR/roon-site-bridge"
+if [ "$HAD_PREV_BIN" = 1 ]; then
+  echo "   - Backup binary: $DIR/roon-site-bridge.prev"
+fi
+echo "   - Config:        $DIR/config.json"
+if [ "$HAD_PREV_CFG" = 1 ]; then
+  echo "   - Backup config: $DIR/config.json.prev"
+fi
+echo "   - Service:       $SERVICE_FILE"
+if [ "$OS" = darwin ]; then
+  echo "   - Log file:      /var/log/roon-site-bridge.log"
+else
+  echo "   - Logs:          journalctl -u roon-site-bridge"
+fi
 `))
 
 func (w *webUI) agentInstall(rw http.ResponseWriter, r *http.Request) {

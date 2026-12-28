@@ -119,10 +119,12 @@ manual_linux_install() {
   detect_arch
   download_binary
 
+  HAD_PREV_BIN=0
   if [ -f "$TARGET_DIR/roon-site-bridge" ]; then
     OLD=$("$TARGET_DIR/roon-site-bridge" version 2>/dev/null || echo unknown)
     say "Updating v$OLD -> v$NEW in $TARGET_DIR (previous version kept as roon-site-bridge.prev)"
     cp "$TARGET_DIR/roon-site-bridge" "$TARGET_DIR/roon-site-bridge.prev"
+    HAD_PREV_BIN=1
   else
     say "Saving roon-site-bridge v$NEW to $TARGET_DIR/roon-site-bridge"
   fi
@@ -164,10 +166,13 @@ manual_linux_install() {
   else PORT_ENV=""; fi
 
   echo
-  say "Downloaded to $TARGET_DIR:"
-  echo "   - $TARGET_DIR/roon-site-bridge (v$NEW)"
+  say "Downloaded files:"
+  echo "   - Binary:         $TARGET_DIR/roon-site-bridge (v$NEW)"
+  if [ "$HAD_PREV_BIN" = 1 ]; then
+    echo "   - Backup binary:  $TARGET_DIR/roon-site-bridge.prev"
+  fi
   if [ "$CFG_OK" = 1 ]; then
-    echo "   - $TARGET_DIR/hub.example.json (example hub config for reference)"
+    echo "   - Example config: $TARGET_DIR/hub.example.json"
   fi
   echo
   say "Next steps to initialize and start the hub manually:"
@@ -228,18 +233,39 @@ if [ "${1:-}" = uninstall ]; then
   if [ -x "$DIR/roon-site-bridge" ] && [ -f "$DIR/config.json" ] && grep -q '"role": *"hub"' "$DIR/config.json"; then
     "$DIR/roon-site-bridge" standin-clear -config "$DIR/config.json" || true
   fi
+  SAVED_CFG=""
   if [ -f "$DIR/config.json" ]; then
     cp "$DIR/config.json" "$ROOT_HOME/roon-site-bridge-config.json"
-    say "Your config (sites, keys, devices) is saved in $ROOT_HOME/roon-site-bridge-config.json"
+    SAVED_CFG="$ROOT_HOME/roon-site-bridge-config.json"
   fi
+  REMOVED_SVC=""
   if [ "$OS" = linux ]; then
+    if [ -f "$UNIT" ]; then REMOVED_SVC="$UNIT"; fi
     rm -f "$UNIT"
     if has_systemd; then systemctl daemon-reload; fi
   else
+    if [ -f "$PLIST" ]; then REMOVED_SVC="$PLIST"; fi
     rm -f "$PLIST"
   fi
+  REMOVED_DIR=""
+  if [ -d "$DIR" ]; then REMOVED_DIR="$DIR"; fi
   rm -rf "$DIR"
+  echo
   say "Uninstalled."
+  if [ -n "$REMOVED_DIR" ] || [ -n "$REMOVED_SVC" ]; then
+    echo "   Removed:"
+    if [ -n "$REMOVED_DIR" ]; then echo "   - $REMOVED_DIR (binary, config, backups)"; fi
+    if [ -n "$REMOVED_SVC" ]; then echo "   - $REMOVED_SVC (service file)"; fi
+  fi
+  if [ -n "$SAVED_CFG" ]; then
+    echo "   Saved config backup:"
+    echo "   - $SAVED_CFG"
+  fi
+  if [ "$OS" = darwin ] && [ -f /var/log/roon-site-bridge.log ]; then
+    echo "   Kept log file (remove manually if not needed):"
+    echo "   - /var/log/roon-site-bridge.log"
+  fi
+  echo
   exit 0
 fi
 
@@ -274,10 +300,12 @@ fi
 download_binary
 
 mkdir -p "$DIR"
+HAD_PREV_BIN=0
 if [ -f "$DIR/roon-site-bridge" ]; then
   OLD=$("$DIR/roon-site-bridge" version 2>/dev/null || echo unknown)
   say "Updating v$OLD -> v$NEW (previous version kept as roon-site-bridge.prev)"
   cp "$DIR/roon-site-bridge" "$DIR/roon-site-bridge.prev"
+  HAD_PREV_BIN=1
 else
   say "Installing v$NEW in $DIR"
 fi
@@ -306,8 +334,10 @@ if [ ! -f "$DIR/config.json" ]; then
 fi
 
 # --- service -----------------------------------------------------------------------------
+INSTALLED_SVC=""
 if [ -z "${RSB_NO_SYSTEMD:-}" ] && [ -z "${RSB_NO_SERVICE:-}" ]; then
   if [ "$OS" = linux ]; then
+    INSTALLED_SVC="$UNIT"
     cat > "$UNIT" <<UNITEOF
 [Unit]
 Description=Roon Site Bridge
@@ -331,6 +361,7 @@ UNITEOF
     sleep 3
     systemctl is-active --quiet roon-site-bridge || { journalctl -u roon-site-bridge -n 20 --no-pager; die "the service didn't start (log above)"; }
   else
+    INSTALLED_SVC="$PLIST"
     cat > "$PLIST" <<PLISTEOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -377,6 +408,24 @@ fi
 
 echo
 say "Roon Site Bridge v$NEW is running."
+echo
+say "Installed files:"
+echo "   - Binary:           $DIR/roon-site-bridge"
+if [ "$HAD_PREV_BIN" = 1 ]; then
+  echo "   - Backup binary:    $DIR/roon-site-bridge.prev"
+fi
+echo "   - Config:           $DIR/config.json"
+if [ -n "$PASSWORD" ]; then
+  echo "   - Initial password: $ROOT_HOME/.rsb-admin-initial-password"
+fi
+if [ -n "$INSTALLED_SVC" ]; then
+  echo "   - Service:          $INSTALLED_SVC"
+fi
+if [ "$OS" = darwin ]; then
+  echo "   - Log file:         /var/log/roon-site-bridge.log"
+else
+  echo "   - Logs:             journalctl -u roon-site-bridge"
+fi
 echo
 if [ "$DISPLAY_PORT" != off ] && [ "$DISPLAY_PORT" != OFF ]; then
   echo "   Open the web admin:  http://$MYIP:$DISPLAY_PORT"

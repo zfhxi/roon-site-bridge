@@ -93,13 +93,44 @@ Overview 页面会列出检测到的各类问题及对应的修复建议：Core 
 - 管理界面使用明文 HTTP：请仅在局域网或 VPN 内访问，切勿暴露到公网。
 - agent 安装命令中包含该站点的密钥，请像密码一样妥善保管。点击 **Sites → New key** 可使旧密钥立即失效。
 
+## 服务管理（Hub 与 Agent）
+
+Hub 与 Agent 使用相同的服务名称（Linux systemd 为 `roon-site-bridge`，macOS launchd 为 `com.roon-site-bridge`）。如已是 root 用户可省略 `sudo`。
+
+**Linux（systemd）：**
+```sh
+sudo systemctl start roon-site-bridge                   # 启动
+sudo systemctl stop roon-site-bridge                    # 停止
+sudo systemctl restart roon-site-bridge                 # 重启
+sudo systemctl status roon-site-bridge                  # 查看服务运行状态
+sudo journalctl -u roon-site-bridge -n 100 --no-pager   # 查看最近 100 行日志
+sudo journalctl -u roon-site-bridge -f                  # 实时跟踪日志
+```
+
+**macOS（launchd）：**
+```sh
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.roon-site-bridge.plist  # 启动
+sudo launchctl bootout system/com.roon-site-bridge                                 # 停止（因开启 KeepAlive，直接 kill 会自动拉起）
+sudo launchctl kickstart -k system/com.roon-site-bridge                            # 重启
+sudo launchctl print system/com.roon-site-bridge | grep -E "state =|pid ="         # 查看服务运行状态
+tail -n 100 /var/log/roon-site-bridge.log                                          # 查看最近 100 行日志
+tail -f /var/log/roon-site-bridge.log                                              # 实时跟踪日志
+```
+
+**查看 Hub 业务状态**（站点在线情况、已共享设备与最近通信时间，仅 Hub）：
+```sh
+sudo /opt/roon-site-bridge/roon-site-bridge status
+```
+
+*（在不支持 systemd 的 Linux 设备上手动运行时：后台启动用 `sudo nohup ./roon-site-bridge -config ./config.json > ./roon-site-bridge.log 2>&1 &`，停止用 `sudo pkill roon-site-bridge`，查看状态用 `ps aux | grep roon-site-bridge` 或 `./roon-site-bridge status`，查看日志用 `tail -f ./roon-site-bridge.log`。）*
+
 ## 故障排查
 
-请参阅[安装指南中的故障排查表](docs/SETUP-zh.md#故障排查)。简明排查步骤如下：
+请参阅[安装指南中的故障排查表](docs/SETUP-zh.md#故障排查)以及[常见问题与排查（Q&A）](docs/QA-zh.md)。简明排查步骤如下：
 
 1. 首先查看 **Overview → Needs attention**。
 2. 查看 **Roon 自身日志**了解它为何忽略了某设备。在 Core 上打开 `RoonServer/Logs/RoonServer_log.txt`，过滤 `mdns/discovery`、`airplay`、`sonos`、`autodetect`。
-3. 在 hub 上运行 `roon-site-bridge status`；在 Linux 上通过 `journalctl -u roon-site-bridge`、在 macOS 上通过 `tail -f /var/log/roon-site-bridge.log` 查看日志。
+3. 使用上方的服务管理命令查看 Hub / Agent 运行状态与日志。
 4. 开启 **Settings → Advanced → Debug logging** 可记录每一个被转发的数据包。
 
 Roon Ready 设备与已连接的客户端在建立连接后非常安静，空闲时流量为零属于正常现象。

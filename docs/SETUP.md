@@ -272,18 +272,33 @@ It stops the service and removes everything. A copy of your settings is kept at
 | Can't open the web admin | Use the hub's IP and port 8080: `http://HUB-IP:8080`. On the hub, run `systemctl status roon-site-bridge`. |
 | Forgot the admin password | On the hub: `sudo /opt/roon-site-bridge/roon-site-bridge passwd -random`. It prints a new one. |
 
-**Useful commands** (on the hub or an agent; drop `sudo` if you're root):
+**Managing hub & agent (start, stop, restart, status, logs)** — drop `sudo` if you're root:
 
-```
-# Linux (systemd)
-sudo /opt/roon-site-bridge/roon-site-bridge status      # hub only: sites, devices, last heard
-sudo journalctl -u roon-site-bridge -n 100 --no-pager   # the last 100 log lines
-sudo systemctl restart roon-site-bridge                 # restart it
+```sh
+# Linux (systemd) — works for both hub and agent
+sudo systemctl start roon-site-bridge                   # start
+sudo systemctl stop roon-site-bridge                    # stop
+sudo systemctl restart roon-site-bridge                 # restart
+sudo systemctl status roon-site-bridge                  # service status
+sudo journalctl -u roon-site-bridge -n 100 --no-pager   # last 100 log lines
+sudo journalctl -u roon-site-bridge -f                  # follow live logs
 
-# macOS (launchd)
-sudo /opt/roon-site-bridge/roon-site-bridge status      # hub only: sites, devices, last heard
-tail -n 100 /var/log/roon-site-bridge.log               # the last 100 log lines
-sudo launchctl kickstart -k system/com.roon-site-bridge # restart it
+# macOS (launchd) — works for both hub and agent
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.roon-site-bridge.plist  # start
+sudo launchctl bootout system/com.roon-site-bridge                                 # stop
+sudo launchctl kickstart -k system/com.roon-site-bridge                            # restart
+sudo launchctl print system/com.roon-site-bridge | grep -E "state =|pid ="         # service status
+tail -n 100 /var/log/roon-site-bridge.log                                          # last 100 log lines
+tail -f /var/log/roon-site-bridge.log                                              # follow live logs
+
+# Linux without systemd (manual run in current directory)
+sudo nohup ./roon-site-bridge -config ./config.json > ./roon-site-bridge.log 2>&1 &  # start in background
+sudo pkill roon-site-bridge                                                          # stop
+ps aux | grep roon-site-bridge                                                       # check process
+tail -f ./roon-site-bridge.log                                                       # follow live logs
+
+# Hub runtime status (sites, shared devices, last heard — hub only)
+sudo /opt/roon-site-bridge/roon-site-bridge status
 ```
 
 **Roon's own log** says why it ignores a device. Look for lines with the device's IP or name in

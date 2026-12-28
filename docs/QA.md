@@ -12,6 +12,7 @@ This document covers common issues and solutions when running Roon Site Bridge o
 - [2. Remote macOS / iPhone Clients over Tailscale](#2-remote-macos--iphone-clients-over-tailscale)
   - [Q3: My iPhone is on Tailscale and on the same remote LAN as my Mac — why does Roon show my Mac's audio but not my iPhone's?](#q3-my-iphone-is-on-tailscale-and-on-the-same-remote-lan-as-my-mac--why-does-roon-show-my-macs-audio-but-not-my-iphones)
   - [Q4: What should I check when running the Agent and Roon App on the same Mac?](#q4-what-should-i-check-when-running-the-agent-and-roon-app-on-the-same-mac)
+  - [Q5: The site is `online` and `Core → site` increases, but `site → Core` stays `0` and the device shows `not on network` — why?](#q5-the-site-is-online-and-core--site-increases-but-site--core-stays-0-and-the-device-shows-not-on-network--why)
 
 ---
 
@@ -158,3 +159,35 @@ If your remote LAN (`192.168.1.0/24`) also has Roon Ready streamers or AirPlay s
    - On startup, the Agent automatically detects the local IP used to reach the Hub (e.g., Tailscale `100.64.0.3`) and associates it with the Mac's hardware MAC address. You do not need to manually fill in `VPN / reachable IP` for the Mac running the Agent itself.
 3. **Keep the Mac awake**
    - Under **System Settings → Battery / Energy**, prevent automatic sleeping when the display is off so the Agent and active audio sessions stay online.
+
+---
+
+### Q5: The site is `online` and `Core → site` increases, but `site → Core` stays `0` and the device shows `not on network` — why?
+
+#### Symptoms
+
+- On the Hub **Overview** page, the remote site is `online` with fresh heartbeats, `Core → site` keeps increasing, but `site → Core` stays `0`, and the shared device shows **Address: `not on network`** / **Last heard: `not yet`**.
+- Checking the Agent log (`tail -n 50 /var/log/roon-site-bridge.log` on macOS, or `sudo journalctl -u roon-site-bridge -n 50 --no-pager` on Linux) shows:
+  - The Agent is pointed at the Hub's **LAN IP** (e.g., `hub 192.168.22.249:9005`), and never prints `allowed: ...` or `found at ...`;
+  - Diagnostic warnings like:
+    ```text
+    WARNING: ignoring valid hub packet from 100.64.0.2 (configured hub is 192.168.22.249) — asymmetric VPN/Tailscale routing? Set hub_address to 100.64.0.2 in hub Settings and update this agent's config
+    no reply from hub 192.168.22.249:9005 after 30s since startup (check hub_address, VPN return path, keys, clocks)
+    ```
+
+#### Root Cause
+
+**Asymmetric VPN/Tailscale source IP:**
+
+1. By default (when `hub_address` is empty), the Hub gives agents its LAN IP (e.g., `192.168.22.249:9005`).
+2. The Agent sends heartbeats from its Tailscale IP (`100.64.0.3`) to `192.168.22.249:9005`. The Hub receives them and marks the site **`online`**.
+3. When the Hub sends config (`TypeConfig`) and discovery packets (`TypeDiscovery`) back to `100.64.0.3:9005`, the Hub host routes the UDP packet out through `tailscale0` with its **Tailscale IP (`100.64.0.2`)** as the source IP instead of `192.168.22.249`.
+4. The Agent only accepts tunnel packets from its configured `hub` IP (`192.168.22.249`), so it drops every reply from `100.64.0.2` and never receives the shared device list.
+
+#### Solution
+
+1. In the Hub Web UI, go to **Settings**, set **Hub address** (`hub_address`) to the Hub's Tailscale IP (e.g., `100.64.0.2`), and click **Save & restart hub**.
+2. Update the Agent's config using either method:
+   - Re-run the site's one-line install command from **Sites** on the Agent machine; or
+   - Edit `/opt/roon-site-bridge/config.json` on the Agent to set `"hub": "100.64.0.2:9005"` and restart the Agent (`sudo launchctl kickstart -k system/com.roon-site-bridge` on macOS, or `sudo systemctl restart roon-site-bridge` on Linux).
+3. Verify the Agent log now shows `allowed: ...` and `found at <agent-ip>`, and **Overview** displays the device's IP with `site → Core` incrementing.

@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"log"
 	"net"
+	"os/exec"
+	"strings"
 	"testing"
 	"time"
 )
@@ -116,10 +119,15 @@ func TestAgentInstallTemplateRenders(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := b.String()
-	for _, want := range []string{"Darwin", "launchctl bootstrap", "com.roon-site-bridge.plist", "shasum -a 256", "systemctl"} {
+	for _, want := range []string{"Darwin", "launchctl bootstrap", "com.roon-site-bridge.plist", "shasum -a 256", "systemctl", "Installed files:", "$SERVICE_FILE"} {
 		if !bytes.Contains([]byte(s), []byte(want)) {
 			t.Fatalf("rendered agent installer missing %q", want)
 		}
+	}
+	cmd := exec.Command("sh", "-n")
+	cmd.Stdin = strings.NewReader(s)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("rendered agent installer failed sh -n: %v\n%s", err, out)
 	}
 }
 
@@ -294,5 +302,71 @@ func TestAdvertiseIPConfigAndForward(t *testing.T) {
 	}
 	if !msg.SrcIP.Equal(net.IPv4(100, 64, 0, 5)) || msg.SrcPort != 58987 || msg.DstPort != 51234 {
 		t.Fatalf("forwarded msg = %+v, want SrcIP=100.64.0.5 SrcPort=58987 DstPort=51234", msg)
+	}
+}
+
+func TestAgentObservability(t *testing.T) {
+	var logs bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	key := bytes.Repeat([]byte{9}, 32)
+	start := time.Now().Add(-35 * time.Second)
+	a := &Agent{
+		cfg:     &Config{Site: "MBP"},
+		key:     key,
+		hub:     &net.UDPAddr{IP: net.IPv4(192, 168, 22, 249), Port: 9005},
+		started: start,
+		eps:     map[string]*epState{},
+	}
+
+	// 1. Valid packet arriving from asymmetric VPN IP (100.64.0.2 instead of 192.168.22.249):
+	// should log an actionable hub_address warning once, then rate-limit.
+	now := time.Now()
+	validPkt := Encode(key, &Msg{Type: TypeConfig, Time: now, Payload: []byte(`{"endpoints":[]}`)})
+	wrongSrc := &net.UDPAddr{IP: net.IPv4(100, 64, 0, 2), Port: 9005}
+	a.handleTunnelPacket(wrongSrc, validPkt, now)
+	a.handleTunnelPacket(wrongSrc, validPkt, now.Add(5*time.Second)) // rate-limited
+	got := logs.String()
+	if !strings.Contains(got, "ignoring valid hub packet from 100.64.0.2 (configured hub is 192.168.22.249)") ||
+		!strings.Contains(got, "Set hub_address to 100.64.0.2") {
+		t.Fatalf("unexpected mismatch log: %q", got)
+	}
+	if strings.Count(got, "ignoring valid hub packet") != 1 {
+		t.Fatalf("expected rate-limited single log, got %q", got)
+	}
+	if !a.lastHubRx.IsZero() {
+		t.Fatal("mismatched source packet must not update lastHubRx")
+	}
+
+	// After 30s rate-limit window, an unauthenticated packet from another IP logs a generic warning.
+	logs.Reset()
+	a.handleTunnelPacket(&net.UDPAddr{IP: net.IPv4(10, 0, 0, 9), Port: 9005}, []byte("garbage"), now.Add(31*time.Second))
+	if !strings.Contains(logs.String(), "ignoring packet from unexpected source 10.0.0.9") {
+		t.Fatalf("expected generic unexpected source log, got %q", logs.String())
+	}
+
+	// 2. checkHubReplyTimeout must trigger when lastHubRx is zero after >=30s since startup.
+	if warn, _, never := a.checkHubReplyTimeout(start.Add(20 * time.Second)); warn || !never {
+		t.Fatalf("unexpected warn at 20s: warn=%v never=%v", warn, never)
+	}
+	if warn, _, never := a.checkHubReplyTimeout(start.Add(35 * time.Second)); !warn || !never {
+		t.Fatalf("expected initial timeout warn at 35s: warn=%v never=%v", warn, never)
+	}
+	// Must not repeat while still unheard.
+	if warn, _, _ := a.checkHubReplyTimeout(start.Add(45 * time.Second)); warn {
+		t.Fatal("expected single warning until hub replies")
+	}
+	// Once a valid packet from the configured hub arrives, timeout resets.
+	a.handleTunnelPacket(&net.UDPAddr{IP: net.IPv4(192, 168, 22, 249), Port: 9005}, validPkt, start.Add(50*time.Second))
+	if a.lastHubRx.IsZero() || a.noReplyWarned {
+		t.Fatal("valid hub packet should record lastHubRx and clear noReplyWarned")
+	}
+	if warn, _, never := a.checkHubReplyTimeout(start.Add(70 * time.Second)); warn || never {
+		t.Fatalf("unexpected warn 20s after reply: warn=%v never=%v", warn, never)
+	}
+	if warn, _, never := a.checkHubReplyTimeout(start.Add(85 * time.Second)); !warn || never {
+		t.Fatalf("expected post-reply timeout warn at 35s: warn=%v never=%v", warn, never)
 	}
 }

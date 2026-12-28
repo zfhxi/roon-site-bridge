@@ -137,14 +137,46 @@ clock drift, key mismatches, and shared devices that can't be found.
 - The agent install command contains that site's key; treat it like a password. **Sites → New key**
   invalidates it.
 
+## Managing the service (hub & agent)
+
+Both the hub and agents run under the same service name (`roon-site-bridge` on Linux systemd,
+`com.roon-site-bridge` on macOS launchd). Omit `sudo` if you are already root.
+
+**Linux (systemd):**
+```sh
+sudo systemctl start roon-site-bridge                   # start
+sudo systemctl stop roon-site-bridge                    # stop
+sudo systemctl restart roon-site-bridge                 # restart
+sudo systemctl status roon-site-bridge                  # service status
+sudo journalctl -u roon-site-bridge -n 100 --no-pager   # last 100 log lines
+sudo journalctl -u roon-site-bridge -f                  # follow live logs
+```
+
+**macOS (launchd):**
+```sh
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.roon-site-bridge.plist  # start
+sudo launchctl bootout system/com.roon-site-bridge                                 # stop (KeepAlive restarts plain kill)
+sudo launchctl kickstart -k system/com.roon-site-bridge                            # restart
+sudo launchctl print system/com.roon-site-bridge | grep -E "state =|pid ="         # service status
+tail -n 100 /var/log/roon-site-bridge.log                                          # last 100 log lines
+tail -f /var/log/roon-site-bridge.log                                              # follow live logs
+```
+
+**Hub runtime status** (sites, shared devices, last heard — hub only):
+```sh
+sudo /opt/roon-site-bridge/roon-site-bridge status
+```
+
+*(On Linux machines without systemd where you run the binary manually: start with `sudo nohup ./roon-site-bridge -config ./config.json > ./roon-site-bridge.log 2>&1 &`, stop with `sudo pkill roon-site-bridge`, check with `ps aux | grep roon-site-bridge` / `./roon-site-bridge status`, and view logs with `tail -f ./roon-site-bridge.log`.)*
+
 ## Troubleshooting
 
-See the [setup guide's troubleshooting table](docs/SETUP.md#troubleshooting). In short:
+See the [setup guide's troubleshooting table](docs/SETUP.md#troubleshooting) and [Troubleshooting & Q&A](docs/QA.md). In short:
 
 1. **Overview → Needs attention** first.
 2. **Roon's own log** says why it ignores a device. On the Core:
    `RoonServer/Logs/RoonServer_log.txt`, then grep `mdns/discovery`, `airplay`, `sonos`, `autodetect`.
-3. `roon-site-bridge status` on the hub; `journalctl -u roon-site-bridge` on Linux or `tail -f /var/log/roon-site-bridge.log` on macOS.
+3. Check status and logs using the service commands above.
 4. **Settings → Advanced → Debug logging** logs every forwarded packet.
 
 Roon Ready devices and connected apps are quiet once connected. Zero traffic is normal while idle.
