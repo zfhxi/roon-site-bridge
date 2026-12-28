@@ -15,6 +15,7 @@ import (
 type epState struct {
 	Endpoint
 	IPs      []net.IP // bonded Sonos speakers can share one MAC across several IPs
+	advIP    net.IP   // optional VPN/routable IPv4 advertised to the Core instead of LAN IP
 	LastSeen time.Time
 }
 
@@ -168,9 +169,10 @@ func (a *Agent) listenLoop(p *protoDef) {
 		if ip == nil {
 			continue
 		}
-		// Only accept packets from our LAN subnet or from this host's own reachable IP.
-		// Drops loopback (127.0.0.1), local VM/Docker bridges, and remote VPN peers (like the hub).
-		if !a.lanNet.Contains(ip) && !ip.Equal(a.selfIP) {
+		// Only accept packets from our LAN subnet, from this host's own reachable IP,
+		// or from a configured endpoint's explicit advertise_ip (e.g. a Tailscale peer).
+		// Drops loopback (127.0.0.1), local VM/Docker bridges, and unrelated VPN peers.
+		if !a.lanNet.Contains(ip) && !ip.Equal(a.selfIP) && !a.isConfiguredAdvIP(ip) {
 			continue
 		}
 		// When this host reaches the hub over a separate VPN IP (e.g. Tailscale 100.64.0.3 != en0),
@@ -199,13 +201,27 @@ func (a *Agent) listenLoop(p *protoDef) {
 func (a *Agent) forward(ep *epState, p *protoDef, ip net.IP, sport, dport uint16, pkt []byte) {
 	a.mu.Lock()
 	ep.LastSeen = time.Now()
+	advIP := ep.advIP
 	a.mu.Unlock()
-	m := &Msg{Type: TypeReply, Proto: p.ID, SrcIP: ip, SrcPort: sport, DstPort: dport, Payload: pkt}
+	srcIP := ip
+	if advIP != nil && !advIP.Equal(ip) {
+		if p.ID == ProtoMDNS {
+			if rw := mdnsRewrite(pkt, ip, advIP); rw != nil {
+				pkt = rw
+			}
+		}
+		srcIP = advIP
+	}
+	m := &Msg{Type: TypeReply, Proto: p.ID, SrcIP: srcIP, SrcPort: sport, DstPort: dport, Payload: pkt}
 	if _, err := a.tun.WriteToUDP(Encode(a.key, m), a.hub); err == nil {
 		a.repliesTx.Add(1)
 	}
 	if a.cfg.Debug {
-		a.logf("%s endpoint %s %s:%d -> hub -> core :%d (%d bytes)", p.Name, ep.Name, ip, sport, dport, len(pkt))
+		if !srcIP.Equal(ip) {
+			a.logf("%s endpoint %s %s (as %s):%d -> hub -> core :%d (%d bytes)", p.Name, ep.Name, ip, srcIP, sport, dport, len(pkt))
+		} else {
+			a.logf("%s endpoint %s %s:%d -> hub -> core :%d (%d bytes)", p.Name, ep.Name, ip, sport, dport, len(pkt))
+		}
 	}
 }
 
@@ -251,8 +267,17 @@ func (a *Agent) deliverToEndpoints(m *Msg) {
 	a.mu.Lock()
 	for _, e := range a.eps {
 		if e.Has(p.Name) {
+			hasAdv := false
 			for _, ip := range e.IPs {
+				if e.advIP != nil && ip.Equal(e.advIP) {
+					hasAdv = true
+				}
 				dst = append(dst, target{e.Name, ip})
+			}
+			// If this endpoint has an explicit VPN/reachable IP (e.g. Tailscale 100.64.0.5),
+			// also target it directly so unicast RAAT queries work even if it's off-LAN.
+			if e.advIP != nil && !hasAdv {
+				dst = append(dst, target{e.Name, e.advIP})
 			}
 		}
 	}
@@ -305,6 +330,7 @@ func (a *Agent) deliverToEndpoints(m *Msg) {
 			a.logf("%s session: %v", p.Name, err)
 		}
 	}
+	var vpnOut *net.UDPConn
 	for _, t := range dst {
 		if t.ip.Equal(a.selfIP) {
 			// Target is this same machine (e.g. Roon/RAATServer running alongside this agent):
@@ -328,7 +354,19 @@ func (a *Agent) deliverToEndpoints(m *Msg) {
 			}
 			continue
 		}
-		if _, err := lanOut.WriteToUDP(m.Payload, &net.UDPAddr{IP: t.ip, Port: int(m.DstPort)}); err == nil {
+		sock := lanOut
+		if !a.lanNet.Contains(t.ip) && a.selfIP != nil && !a.selfIP.Equal(a.lanIP) {
+			if vpnOut == nil {
+				if s, err := a.session(p, a.selfIP, m.SrcIP, m.SrcPort, false); err == nil {
+					vpnOut = s.conn
+				} else {
+					a.logf("%s vpn session: %v", p.Name, err)
+					vpnOut = out
+				}
+			}
+			sock = vpnOut
+		}
+		if _, err := sock.WriteToUDP(m.Payload, &net.UDPAddr{IP: t.ip, Port: int(m.DstPort)}); err == nil {
 			a.toEP.Add(1)
 		}
 		if a.cfg.Debug {
@@ -351,9 +389,11 @@ func (a *Agent) session(p *protoDef, bindIP, coreIP net.IP, corePort uint16, loc
 	}
 	if localLoop {
 		_ = multicastLocalLoop(c, bindIP)
-	} else if err := multicastOut(c, bindIP); err != nil {
-		c.Close()
-		return nil, err
+	} else if p.GroupQuery {
+		if err := multicastOut(c, bindIP); err != nil {
+			c.Close()
+			return nil, err
+		}
 	}
 	localPort := uint16(c.LocalAddr().(*net.UDPAddr).Port)
 	s := &querySession{p: p, conn: c, coreIP: coreIP, corePort: corePort, expires: time.Now().Add(15 * time.Second)}
@@ -449,14 +489,19 @@ func (a *Agent) applyConfig(p []byte) {
 			continue
 		}
 		e.MAC = mac
+		advIP := net.ParseIP(strings.TrimSpace(e.AdvertiseIP)).To4()
+		if advIP != nil {
+			e.AdvertiseIP = advIP.String()
+		}
 		if old, ok := a.eps[mac]; ok {
-			if strings.Join(old.Protocols, ",") != strings.Join(e.Protocols, ",") || old.Name != e.Name {
+			if strings.Join(old.Protocols, ",") != strings.Join(e.Protocols, ",") || old.Name != e.Name || old.AdvertiseIP != e.AdvertiseIP {
 				changed = true
 			}
 			old.Endpoint = e
+			old.advIP = advIP
 			next[mac] = old
 		} else {
-			next[mac] = &epState{Endpoint: e}
+			next[mac] = &epState{Endpoint: e, advIP: advIP}
 			changed = true
 		}
 	}
@@ -465,10 +510,25 @@ func (a *Agent) applyConfig(p []byte) {
 	a.mu.Unlock()
 	if changed {
 		for _, e := range c.Endpoints {
-			a.logf("allowed: %s (%s) %v", e.Name, e.MAC, e.Protocols)
+			if e.AdvertiseIP != "" {
+				a.logf("allowed: %s (%s, via %s) %v", e.Name, e.MAC, e.AdvertiseIP, e.Protocols)
+			} else {
+				a.logf("allowed: %s (%s) %v", e.Name, e.MAC, e.Protocols)
+			}
 		}
 		a.resolve(true)
 	}
+}
+
+func (a *Agent) isConfiguredAdvIP(ip net.IP) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, e := range a.eps {
+		if e.advIP != nil && e.advIP.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Agent) rebuildIndexLocked() {
@@ -476,6 +536,9 @@ func (a *Agent) rebuildIndexLocked() {
 	for _, e := range a.eps {
 		for _, ip := range e.IPs {
 			a.byIP[ip.String()] = e
+		}
+		if e.advIP != nil {
+			a.byIP[e.advIP.String()] = e
 		}
 	}
 	for ip := range a.byIP {
@@ -568,7 +631,9 @@ func (a *Agent) resolve(forceSweep bool) {
 	for mac, e := range a.eps {
 		ips := ipsByMAC[mac]
 		if len(ips) == 0 {
-			missing = true
+			if e.advIP == nil {
+				missing = true
+			}
 			continue
 		}
 		if old, now := ipsString(e.IPs), ipsString(ips); old != now {

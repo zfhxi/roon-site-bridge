@@ -202,3 +202,77 @@ func TestFragmentIPv4(t *testing.T) {
 		t.Fatal("small packet must pass unchanged")
 	}
 }
+
+func TestAdvertiseIPConfigAndForward(t *testing.T) {
+	keyHex := "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+	good := []byte(`{"role":"hub","core_ips":["192.168.22.249"],"sites":[{"name":"MBP","agent":"100.64.0.3:9005","key":"` + keyHex + `","endpoints":[{"name":"iPhone 16","mac":"b6:c1:8f:73:0b:d4","protocols":["raat"],"advertise_ip":"100.64.0.5"}]}]}`)
+	cfg, err := LoadConfigBytes(good, "good.json")
+	if err != nil {
+		t.Fatalf("LoadConfigBytes good: %v", err)
+	}
+	if cfg.Sites[0].Endpoints[0].AdvertiseIP != "100.64.0.5" {
+		t.Fatalf("got AdvertiseIP=%q", cfg.Sites[0].Endpoints[0].AdvertiseIP)
+	}
+	bad := []byte(`{"role":"hub","core_ips":["192.168.22.249"],"sites":[{"name":"MBP","agent":"100.64.0.3:9005","key":"` + keyHex + `","endpoints":[{"name":"iPhone 16","mac":"b6:c1:8f:73:0b:d4","protocols":["raat"],"advertise_ip":"not-an-ip"}]}]}`)
+	if _, err := LoadConfigBytes(bad, "bad.json"); err == nil {
+		t.Fatal("expected error for invalid advertise_ip")
+	}
+
+	// Verify Hub nameForIP / standInFor recognize AdvertiseIP.
+	st := &siteState{cfg: Site{Name: "MBP", Endpoints: []Endpoint{
+		{Name: "iPhone 16", MAC: "b6:c1:8f:73:0b:d4", Protocols: []string{"raat", "airplay"}, AdvertiseIP: "100.64.0.5", StandIn: "192.168.22.240"},
+	}}}
+	if got := st.nameForIP("100.64.0.5"); got != "iPhone 16" {
+		t.Fatalf("nameForIP = %q, want iPhone 16", got)
+	}
+	if got := st.standInFor(net.IPv4(100, 64, 0, 5)); !got.Equal(net.IPv4(192, 168, 22, 240)) {
+		t.Fatalf("standInFor = %v, want 192.168.22.240", got)
+	}
+
+	// Verify Agent.forward rewrites LAN SrcIP (192.168.1.8) -> AdvertiseIP (100.64.0.5).
+	hubConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hubConn.Close()
+	agentConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agentConn.Close()
+	key, _ := parseKey(keyHex)
+	a := &Agent{
+		cfg: &Config{Site: "MBP"},
+		key: key,
+		hub: hubConn.LocalAddr().(*net.UDPAddr),
+		tun: agentConn,
+		eps: map[string]*epState{},
+	}
+	ep := &epState{
+		Endpoint: Endpoint{Name: "iPhone 16", MAC: "b6:c1:8f:73:0b:d4", Protocols: []string{"raat"}, AdvertiseIP: "100.64.0.5"},
+		IPs:      []net.IP{net.IPv4(192, 168, 1, 8)},
+		advIP:    net.IPv4(100, 64, 0, 5).To4(),
+	}
+	a.eps[ep.MAC] = ep
+	a.rebuildIndexLocked()
+	if !a.isConfiguredAdvIP(net.IPv4(100, 64, 0, 5)) || a.isConfiguredAdvIP(net.IPv4(100, 64, 0, 9)) {
+		t.Fatal("isConfiguredAdvIP mismatch")
+	}
+	if a.byIP["100.64.0.5"] != ep || a.byIP["192.168.1.8"] != ep {
+		t.Fatal("rebuildIndexLocked should index both LAN IP and AdvertiseIP")
+	}
+	a.forward(ep, protoByID(ProtoRAAT), net.IPv4(192, 168, 1, 8), 58987, 51234, []byte("SOOD\x02R"))
+	hubConn.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 1024)
+	n, _, err := hubConn.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("hub recv: %v", err)
+	}
+	msg, err := Decode(key, buf[:n], time.Now())
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if !msg.SrcIP.Equal(net.IPv4(100, 64, 0, 5)) || msg.SrcPort != 58987 || msg.DstPort != 51234 {
+		t.Fatalf("forwarded msg = %+v, want SrcIP=100.64.0.5 SrcPort=58987 DstPort=51234", msg)
+	}
+}
