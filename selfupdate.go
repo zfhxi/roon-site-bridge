@@ -194,7 +194,7 @@ func (a *Agent) swapIn(exe, tmp, want string) error {
 	}
 	a.logf("updated to v%s; restarting (previous version kept as %s.prev)", want, filepath.Base(exe))
 	time.Sleep(500 * time.Millisecond)
-	os.Exit(0)
+	restartProcess(exe, "agent updated to v"+want)
 	return nil
 }
 

@@ -100,6 +100,7 @@ func newRawSender(mtu int) (*rawSender, error) {
 	if err != nil {
 		return nil, fmt.Errorf("raw socket (needs root): %w", err)
 	}
+	syscall.CloseOnExec(fd)
 	if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_HDRINCL, 1); err != nil {
 		syscall.Close(fd)
 		return nil, err
@@ -249,6 +250,7 @@ func openBPF() (int, error) {
 	for i := 0; i < 256; i++ {
 		fd, err := syscall.Open(fmt.Sprintf("/dev/bpf%d", i), syscall.O_RDWR, 0)
 		if err == nil {
+			syscall.CloseOnExec(fd)
 			return fd, nil
 		}
 		lastErr = err

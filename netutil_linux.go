@@ -72,6 +72,7 @@ func newRawSender(mtu int) (*rawSender, error) {
 	if err != nil {
 		return nil, fmt.Errorf("raw socket (needs root/CAP_NET_RAW): %w", err)
 	}
+	syscall.CloseOnExec(fd)
 	if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_BROADCAST, 1); err != nil {
 		syscall.Close(fd)
 		return nil, err
@@ -131,6 +132,7 @@ func newL2Sender(iface string) (*l2Sender, error) {
 	if err != nil {
 		return nil, fmt.Errorf("packet socket (needs root/CAP_NET_RAW): %w", err)
 	}
+	syscall.CloseOnExec(fd)
 	return &l2Sender{fd: fd, ifindex: ifi.Index, mtu: ifi.MTU}, nil
 }
 

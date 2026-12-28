@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -494,13 +496,61 @@ func (h *Hub) coreMACFor(ip net.IP) net.HardwareAddr {
 	return h.coreMAC[ip.String()]
 }
 
-// restartSoon exits after the current response is sent; systemd (Restart=always) or the
-// container runtime starts the hub again with the saved config.
+// isSupervisedEnv reports whether this process is managed by a service supervisor
+// (systemd or macOS launchd) that will automatically respawn it on exit.
+func isSupervisedEnv(goos string, ppid int, getenv func(string) string) bool {
+	if getenv("RSB_FORCE_EXEC") == "1" {
+		return false
+	}
+	if getenv("INVOCATION_ID") != "" || getenv("NOTIFY_SOCKET") != "" {
+		return true // systemd
+	}
+	if goos == "darwin" && ppid == 1 {
+		if xpc := getenv("XPC_SERVICE_NAME"); xpc != "" && xpc != "0" && !strings.HasPrefix(xpc, "application.") {
+			return true // launchd daemon/agent
+		}
+	}
+	return false
+}
+
+// resolveRestartExe returns the executable path to re-exec on in-place restart.
+func resolveRestartExe(override string) (string, error) {
+	if p := strings.TrimSpace(override); p != "" {
+		return p, nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	// On Linux, /proc/self/exe appends " (deleted)" if the binary on disk was replaced.
+	return strings.TrimSuffix(exe, " (deleted)"), nil
+}
+
+// restartProcess restarts the current process: under systemd/launchd it exits so the
+// service manager respawns it cleanly; otherwise (e.g. nohup / manual run on non-systemd
+// Linux) it re-execs in place via syscall.Exec, preserving PID, args, env and log files.
+func restartProcess(exeOverride, why string) {
+	if isSupervisedEnv(runtime.GOOS, os.Getppid(), os.Getenv) {
+		log.Printf("[bridge] restarting (%s): exiting for service manager", why)
+		os.Exit(0)
+	}
+	exe, err := resolveRestartExe(exeOverride)
+	if err != nil {
+		log.Printf("[bridge] restarting (%s): cannot resolve executable (%v); exiting", why, err)
+		os.Exit(0)
+	}
+	log.Printf("[bridge] restarting in-place (%s): exec %s", why, exe)
+	if err := syscall.Exec(exe, os.Args, os.Environ()); err != nil {
+		log.Printf("[bridge] in-place restart failed (%v); exiting", err)
+		os.Exit(0)
+	}
+}
+
+// restartSoon restarts the hub after the current HTTP response is flushed.
 func restartSoon(why string) {
 	go func() {
 		time.Sleep(700 * time.Millisecond)
-		log.Printf("[hub] restarting: %s", why)
-		os.Exit(0)
+		restartProcess("", why)
 	}()
 }
 

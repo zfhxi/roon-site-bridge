@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -711,5 +712,71 @@ func TestWebDeviceVPNOnlyAndMerge(t *testing.T) {
 	post(w.deviceDelete, url.Values{"site": {"MBP"}, "key": {"ip:100.64.0.5"}})
 	if len(st.endpoints()) != 1 || st.endpoints()[0].Name != "MacBook Pro" {
 		t.Fatalf("delete by key failed, remaining = %+v", st.endpoints())
+	}
+}
+
+func TestIsSupervisedEnv(t *testing.T) {
+	envOf := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+	cases := []struct {
+		name string
+		goos string
+		ppid int
+		env  map[string]string
+		want bool
+	}{
+		{"linux-systemd", "linux", 1, map[string]string{"INVOCATION_ID": "abc123"}, true},
+		{"linux-notify", "linux", 1, map[string]string{"NOTIFY_SOCKET": "/run/systemd/notify"}, true},
+		{"linux-nohup", "linux", 1, map[string]string{}, false},
+		{"linux-manual", "linux", 1234, map[string]string{}, false},
+		{"darwin-launchd", "darwin", 1, map[string]string{"XPC_SERVICE_NAME": "com.roon-site-bridge"}, true},
+		{"darwin-nohup-zero", "darwin", 1, map[string]string{"XPC_SERVICE_NAME": "0"}, false},
+		{"darwin-terminal-app", "darwin", 1, map[string]string{"XPC_SERVICE_NAME": "application.com.apple.Terminal.123"}, false},
+		{"darwin-non-ppid1", "darwin", 555, map[string]string{"XPC_SERVICE_NAME": "com.roon-site-bridge"}, false},
+		{"force-exec-override", "linux", 1, map[string]string{"INVOCATION_ID": "abc", "RSB_FORCE_EXEC": "1"}, false},
+	}
+	for _, tc := range cases {
+		if got := isSupervisedEnv(tc.goos, tc.ppid, envOf(tc.env)); got != tc.want {
+			t.Errorf("%s: isSupervisedEnv = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestRestartProcessInPlace(t *testing.T) {
+	switch os.Getenv("RSB_TEST_REEXEC") {
+	case "1":
+		os.Setenv("RSB_TEST_REEXEC", "2")
+		os.Setenv("RSB_TEST_ORIG_PID", strings.TrimSpace(os.Getenv("RSB_TEST_ORIG_PID")))
+		if os.Getenv("RSB_TEST_ORIG_PID") == "" {
+			os.Setenv("RSB_TEST_ORIG_PID", strconv.Itoa(os.Getpid()))
+		}
+		restartProcess("", "unit test")
+		t.Fatal("restartProcess returned unexpectedly")
+	case "2":
+		if got, want := strconv.Itoa(os.Getpid()), os.Getenv("RSB_TEST_ORIG_PID"); got != want {
+			t.Fatalf("PID changed across syscall.Exec: got %s, want %s", got, want)
+		}
+		os.Stdout.WriteString("REEXEC_OK\n")
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRestartProcessInPlace$")
+	// Strip supervisor vars so the child runs unsupervised like nohup.
+	var env []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "INVOCATION_ID=") || strings.HasPrefix(kv, "NOTIFY_SOCKET=") || strings.HasPrefix(kv, "XPC_SERVICE_NAME=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "RSB_TEST_REEXEC=1")
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("subprocess failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "REEXEC_OK") {
+		t.Fatalf("expected REEXEC_OK in output, got:\n%s", out)
 	}
 }
