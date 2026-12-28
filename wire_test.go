@@ -110,7 +110,7 @@ func TestAgentInstallTemplateRenders(t *testing.T) {
 	err := installTmpl.Execute(&b, map[string]string{
 		"Site": "Office", "SitePath": "Office", "Hub": "http://10.1.0.20:8080", "Token": "deadbeef",
 		"AgentIP": "10.2.0.14", "OS": "darwin", "Arch": "arm64", "Unit": serviceUnit, "Plist": launchdPlist,
-		"Version": version, "ReleaseBase": releaseBase,
+		"Version": version, "ReleaseBase": releaseBaseURL(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -120,6 +120,26 @@ func TestAgentInstallTemplateRenders(t *testing.T) {
 		if !bytes.Contains([]byte(s), []byte(want)) {
 			t.Fatalf("rendered agent installer missing %q", want)
 		}
+	}
+}
+
+func TestReleaseBaseURL(t *testing.T) {
+	orig := releaseRepo
+	t.Cleanup(func() { releaseRepo = orig })
+
+	t.Setenv("RSB_REPO", "")
+	if got := releaseBaseURL(); got != "https://github.com/adresner/roon-site-bridge/releases/download" {
+		t.Fatalf("default releaseBaseURL = %q", got)
+	}
+
+	releaseRepo = "zfhxi/roon-site-bridge"
+	if got := releaseBaseURL(); got != "https://github.com/zfhxi/roon-site-bridge/releases/download" {
+		t.Fatalf("injected releaseBaseURL = %q", got)
+	}
+
+	t.Setenv("RSB_REPO", " /custom/fork/ ")
+	if got := releaseBaseURL(); got != "https://github.com/custom/fork/releases/download" {
+		t.Fatalf("env override releaseBaseURL = %q", got)
 	}
 }
 

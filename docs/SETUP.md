@@ -1,5 +1,7 @@
 # Setup guide
 
+> Language / 语言：**English** · [中文](SETUP-zh.md)
+
 This guide takes you from nothing to Roon playing at your other sites, one step at a time. You'll
 copy and paste a few commands; every one is shown in full, along with what you should see.
 
@@ -127,8 +129,14 @@ Type `exit` to log out.
 
 Log in to the box **at the Core's site** (step 3) and paste this one command:
 
-```
+```sh
 curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo sh
+```
+
+To specify the GitHub repository or web admin port via environment variables (defaults shown):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo REPO=adresner/roon-site-bridge RSB_WEB_PORT=8080 sh
 ```
 
 It downloads the latest release, checks it, finds your Roon Core, and starts the service. You'll see:
@@ -153,6 +161,7 @@ Hub interface eth0 (192.168.1.20, network 192.168.1.0/24). Looking for Roon Core
 | `curl: command not found` | Use this instead: `wget -qO- https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh \| sudo sh` |
 | `no Core answered` | The box isn't on the same network as the Core, or Roon Server isn't running. You can set the Core's IP later in the web admin. |
 | `something already uses port 8080` | Another program on this machine uses port 8080. Re-run with a different port, e.g. `… \| sudo RSB_WEB_PORT=8090 sh`, or set `RSB_WEB_PORT=8090` / `web_listen` in `config.json`. |
+| `systemd is not available on this Linux machine` | Your Linux device (e.g. QNAP NAS, Alpine, OpenWrt, or container) does not run systemd. Answer `y` when prompted to download `roon-site-bridge` and `hub.example.json` to the current directory, then follow the printed steps to run `init` and start the hub manually. |
 
 ## Step 5: First look at the web admin
 
@@ -286,6 +295,8 @@ sudo launchctl kickstart -k system/com.roon-site-bridge # restart it
 | Windows | `%LOCALAPPDATA%\RoonServer\Logs` |
 | macOS | `~/Library/RoonServer/Logs` |
 | Linux | `/var/roon/RoonServer/Logs` |
+
+> For **Tailscale**, co-hosted **Linux / NAS Hub & Roon Server**, and **remote macOS / iPhone** setups, see [Troubleshooting & Q&A](QA.md).
 
 ## Reporting a problem
 

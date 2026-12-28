@@ -1,5 +1,7 @@
 # Roon Site Bridge
 
+> Language / 语言：**English** · [中文](README-zh.md)
+
 Use **one Roon Core from several sites** (home, office, holiday house…) linked by a
 site-to-site VPN, and **share only the devices you pick**. All sites work at the same time.
 Nothing is broadcast onto a remote network, so a speaker at one site never shows up in another
@@ -45,8 +47,14 @@ device over your VPN, as normal routed traffic. The bridge only carries discover
    ```sh
    curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo sh
    ```
-   (No curl: `wget -qO- … | sudo sh`. Already root: leave out `sudo`.) It installs the latest release,
-   finds your Core, and prints the web admin address and password.
+   To specify the GitHub repository or web admin port via environment variables (defaults shown):
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo REPO=adresner/roon-site-bridge RSB_WEB_PORT=8080 sh
+   ```
+   (No curl: `wget -qO- … | sudo sh`. Already root: leave out `sudo`, e.g. `… | REPO=adresner/roon-site-bridge RSB_WEB_PORT=8080 sh`.) It installs the latest release,
+   finds your Core, and prints the web admin address and password. On Linux machines without systemd,
+   the script asks whether to download `roon-site-bridge` and `hub.example.json` into the current
+   directory and prints instructions to initialize and start the hub manually.
 2. Open **http://HUB-IP:8080** (change the port with `RSB_WEB_PORT=8090`, e.g. `... | sudo RSB_WEB_PORT=8090 sh` or at runtime `RSB_WEB_PORT=8090 roon-site-bridge`). Under **Settings**, check the Core, and for remote AirPlay set
    **stand-in addresses** (see below).
 3. **Sites → Add a site:** a name, and the agent box's IP. Run the one-line command it shows on that box.

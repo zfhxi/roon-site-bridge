@@ -20,16 +20,19 @@ jobs:
           have=$(sed -n 's/^var version = "\(.*\)"/\1/p' main.go)
           [ "$want" = "$have" ] || { echo "tag $GITHUB_REF_NAME but main.go says $have"; exit 1; }
       - name: Build
+        env:
+          RELEASE_REPO: ${{ github.repository }}
         run: |
           mkdir dist
+          LDFLAGS="-s -w -X main.releaseRepo=$RELEASE_REPO"
           for t in amd64:amd64 arm64:arm64 arm:armv7; do
             a=${t%%:*}; n=${t##*:}
-            GOOS=linux GOARCH=$a GOARM=7 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o roon-site-bridge .
-            tar -czf dist/roon-site-bridge-linux-$n.tar.gz roon-site-bridge roon-site-bridge.service install.sh README.md LICENSE
+            GOOS=linux GOARCH=$a GOARM=7 CGO_ENABLED=0 go build -trimpath -ldflags="$LDFLAGS" -o roon-site-bridge .
+            tar -czf dist/roon-site-bridge-linux-$n.tar.gz roon-site-bridge roon-site-bridge.service install.sh README.md README-zh.md LICENSE
           done
           for a in arm64 amd64; do
-            GOOS=darwin GOARCH=$a CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o roon-site-bridge .
-            tar -czf dist/roon-site-bridge-darwin-$a.tar.gz roon-site-bridge com.roon-site-bridge.plist install.sh README.md LICENSE
+            GOOS=darwin GOARCH=$a CGO_ENABLED=0 go build -trimpath -ldflags="$LDFLAGS" -o roon-site-bridge .
+            tar -czf dist/roon-site-bridge-darwin-$a.tar.gz roon-site-bridge com.roon-site-bridge.plist install.sh README.md README-zh.md LICENSE
           done
           cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
       - name: Publish

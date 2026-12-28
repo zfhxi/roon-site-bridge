@@ -1,16 +1,18 @@
 #!/bin/sh
 # Roon Site Bridge: install or update the HUB (the machine on the same network as your Roon Core).
 # Supports Linux (systemd) and macOS (launchd, Apple Silicon and Intel).
+# On Linux without systemd, offers to download the binary and example config to the current directory.
 #
 #   curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo sh
 #   wget -qO-  https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo sh
+#   curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo REPO=adresner/roon-site-bridge RSB_WEB_PORT=8080 sh
 #
 # Run it again any time to update. To uninstall: ... | sudo sh -s uninstall
 # Agents (the machines at your other sites) are NOT installed with this: add the site in the hub's
 # web admin and it gives you a one-line command for that machine.
 set -eu
 
-REPO=adresner/roon-site-bridge
+REPO=${REPO:-adresner/roon-site-bridge}
 DIR=${RSB_DIR:-/opt/roon-site-bridge}
 VERSION=${RSB_VERSION:-latest}   # e.g. RSB_VERSION=0.9.4 for a specific release
 WEB_PORT=${RSB_WEB_PORT:-8080}   # e.g. RSB_WEB_PORT=8090 for the hub web admin
@@ -22,14 +24,21 @@ say()  { printf '\033[1m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[33mWARNING: %s\033[0m\n' "$*"; }
 die()  { printf '\033[31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
 
-[ "$(id -u)" = 0 ] || die "this needs root. Put sudo before sh at the end of the command: ... | sudo sh"
+has_systemd() {
+  command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]
+}
 
 case "$(uname -s)" in
   Linux)
     OS=linux
     ROOT_HOME=/root
-    command -v systemctl >/dev/null || die "this installer needs systemd (Debian, Ubuntu, Raspberry Pi OS and most others have it)"
-    check_sha() { sha256sum -c - >/dev/null; }
+    if command -v sha256sum >/dev/null 2>&1; then
+      check_sha() { sha256sum -c - >/dev/null; }
+    elif command -v shasum >/dev/null 2>&1; then
+      check_sha() { shasum -a 256 -c - >/dev/null; }
+    else
+      die "needs sha256sum or shasum"
+    fi
     ;;
   Darwin)
     OS=darwin
@@ -37,19 +46,182 @@ case "$(uname -s)" in
     check_sha() { shasum -a 256 -c - >/dev/null; }
     ;;
   *)
-    die "unsupported OS $(uname -s): the hub runs on Linux (systemd) or macOS (launchd)"
+    die "unsupported OS $(uname -s): the hub runs on Linux or macOS (launchd)"
     ;;
 esac
 
-if command -v curl >/dev/null; then fetch() { curl -fsSL "$1" -o "$2"; }
-elif command -v wget >/dev/null; then fetch() { wget -q "$1" -O "$2"; }
+if command -v curl >/dev/null 2>&1; then fetch() { curl -fsSL "$1" -o "$2"; }
+elif command -v wget >/dev/null 2>&1; then fetch() { wget -q "$1" -O "$2"; }
 else die "needs curl or wget"; fi
+
+detect_arch() {
+  case "$(uname -m)" in
+    x86_64|amd64) ARCH=amd64 ;;
+    aarch64|arm64) ARCH=arm64 ;;
+    armv7*|armv8l)
+      [ "$OS" = linux ] || die "unsupported CPU $(uname -m) on $OS"
+      ARCH=armv7 ;;
+    *) die "unsupported CPU $(uname -m): builds exist for x86_64, arm64 and Linux armv7" ;;
+  esac
+}
+
+download_binary() {
+  NAME="roon-site-bridge-$OS-$ARCH.tar.gz"
+  if [ "$VERSION" = latest ]; then BASE="https://github.com/$REPO/releases/latest/download"
+  else BASE="https://github.com/$REPO/releases/download/v${VERSION#v}"; fi
+  T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+  say "Downloading $NAME ($VERSION)"
+  fetch "$BASE/$NAME" "$T/$NAME" || die "download failed: $BASE/$NAME (does this machine have internet access?)"
+  fetch "$BASE/SHA256SUMS" "$T/SHA256SUMS" || die "download failed: SHA256SUMS"
+  (cd "$T" && grep " $NAME\$" SHA256SUMS | check_sha) || die "checksum mismatch: the download is damaged, try again"
+  tar -xzf "$T/$NAME" -C "$T" roon-site-bridge
+  "$T/roon-site-bridge" version >/dev/null || die "the downloaded program doesn't run on this machine"
+  NEW=$("$T/roon-site-bridge" version)
+}
+
+ask_yes_no() {
+  prompt="$1"
+  if [ -n "${RSB_MANUAL_DOWNLOAD:-}" ]; then
+    case "$RSB_MANUAL_DOWNLOAD" in
+      1|y|Y|yes|YES|Yes) return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
+  if (exec </dev/tty) 2>/dev/null; then
+    printf '%s [y/N]: ' "$prompt" >/dev/tty
+    IFS= read -r ans </dev/tty || ans=""
+  elif [ -t 0 ]; then
+    printf '%s [y/N]: ' "$prompt"
+    IFS= read -r ans || ans=""
+  else
+    warn "non-interactive shell (no /dev/tty); cannot prompt. Re-run interactively or set RSB_MANUAL_DOWNLOAD=1 to download to $PWD."
+    return 2
+  fi
+  case "$ans" in
+    y|Y|yes|YES|Yes) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+manual_linux_install() {
+  TARGET_DIR=$PWD
+  warn "systemd is not available on this Linux machine; automatic service installation is not supported."
+  ans_rc=0
+  ask_yes_no "Download roon-site-bridge and example config (hub.example.json) to $TARGET_DIR?" || ans_rc=$?
+  if [ "$ans_rc" = 2 ]; then
+    exit 1
+  elif [ "$ans_rc" != 0 ]; then
+    say "Cancelled. Nothing was downloaded."
+    exit 0
+  fi
+
+  [ -w "$TARGET_DIR" ] || die "current directory ($TARGET_DIR) is not writable; cd to a writable directory and try again"
+  detect_arch
+  download_binary
+
+  if [ -f "$TARGET_DIR/roon-site-bridge" ]; then
+    OLD=$("$TARGET_DIR/roon-site-bridge" version 2>/dev/null || echo unknown)
+    say "Updating v$OLD -> v$NEW in $TARGET_DIR (previous version kept as roon-site-bridge.prev)"
+    cp "$TARGET_DIR/roon-site-bridge" "$TARGET_DIR/roon-site-bridge.prev"
+  else
+    say "Saving roon-site-bridge v$NEW to $TARGET_DIR/roon-site-bridge"
+  fi
+  mv "$T/roon-site-bridge" "$TARGET_DIR/roon-site-bridge.new"
+  chmod +x "$TARGET_DIR/roon-site-bridge.new"
+  mv "$TARGET_DIR/roon-site-bridge.new" "$TARGET_DIR/roon-site-bridge"
+
+  CFG_REF=main
+  if [ "$VERSION" != latest ]; then CFG_REF="v${VERSION#v}"; fi
+  CFG_OK=0
+  say "Downloading hub.example.json to $TARGET_DIR/hub.example.json"
+  if fetch "https://raw.githubusercontent.com/$REPO/$CFG_REF/examples/hub.example.json" "$T/hub.example.json"; then
+    CFG_OK=1
+  elif [ "$CFG_REF" != main ] && fetch "https://raw.githubusercontent.com/$REPO/main/examples/hub.example.json" "$T/hub.example.json"; then
+    CFG_OK=1
+  fi
+  if [ "$CFG_OK" = 1 ]; then
+    mv "$T/hub.example.json" "$TARGET_DIR/hub.example.json"
+  else
+    warn "couldn't download hub.example.json; you can still generate config.json automatically with 'init' below."
+  fi
+
+  if ! command -v nft >/dev/null 2>&1; then
+    warn "nft (nftables) is missing; install it if you need remote AirPlay support."
+  fi
+
+  MYIP=""
+  if command -v ip >/dev/null 2>&1; then
+    IFACE=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
+    if [ -n "${IFACE:-}" ]; then
+      MYIP=$(ip -4 -o addr show dev "$IFACE" 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')
+    fi
+  fi
+  DISPLAY_IP=${MYIP:-"<HUB-IP>"}
+  CHECK_PORT="${WEB_PORT##*:}"
+  if [ "$(id -u)" = 0 ]; then SUDO=""
+  else SUDO="sudo "; fi
+  if [ -n "${RSB_WEB_PORT:-}" ]; then PORT_ENV="RSB_WEB_PORT=$RSB_WEB_PORT "
+  else PORT_ENV=""; fi
+
+  echo
+  say "Downloaded to $TARGET_DIR:"
+  echo "   - $TARGET_DIR/roon-site-bridge (v$NEW)"
+  if [ "$CFG_OK" = 1 ]; then
+    echo "   - $TARGET_DIR/hub.example.json (example hub config for reference)"
+  fi
+  echo
+  say "Next steps to initialize and start the hub manually:"
+  echo
+  if [ -f "$TARGET_DIR/config.json" ]; then
+    echo "   1. Existing $TARGET_DIR/config.json found (kept untouched)."
+    echo "      To re-initialize from scratch, remove or rename it first, then run:"
+    echo "        ${SUDO}${PORT_ENV}./roon-site-bridge init -config ./config.json"
+  else
+    echo "   1. Initialize ./config.json (auto-detects your LAN interface & Roon Core,"
+    echo "      writes ./config.json, and prints the initial web admin password — write it down!):"
+    echo "        ${SUDO}${PORT_ENV}./roon-site-bridge init -config ./config.json"
+    echo "      (Add '-interface <iface>' if your LAN interface is not detected automatically."
+    echo "       You can also edit ./config.json manually; see ./hub.example.json for reference.)"
+  fi
+  echo
+  echo "   2. Start the hub (requires root / CAP_NET_RAW):"
+  if [ -f "$TARGET_DIR/config.json" ] && [ -n "$PORT_ENV" ]; then
+    RUN_PREFIX="${SUDO}${PORT_ENV}"
+  else
+    RUN_PREFIX="${SUDO}"
+  fi
+  echo "      Foreground (recommended first to verify):"
+  echo "        ${RUN_PREFIX}./roon-site-bridge -config ./config.json"
+  echo "      Background:"
+  echo "        ${RUN_PREFIX}nohup ./roon-site-bridge -config ./config.json > ./roon-site-bridge.log 2>&1 &"
+  echo
+  echo "   3. Check status & open the web admin:"
+  echo "        ./roon-site-bridge status"
+  if [ "$CHECK_PORT" != off ] && [ "$CHECK_PORT" != OFF ]; then
+    echo "        http://$DISPLAY_IP:$CHECK_PORT"
+  fi
+  echo
+  echo "   4. Auto-start on reboot:"
+  echo "      Add the start command to your system's startup script"
+  echo "      (e.g. OpenRC, /etc/rc.local, QNAP autorun.sh, or cron @reboot)."
+  echo
+}
+
+# --- non-systemd Linux fallback ----------------------------------------------------------
+if [ "${1:-}" != uninstall ] && [ "$OS" = linux ] && [ -z "${RSB_NO_SYSTEMD:-}" ] && [ -z "${RSB_NO_SERVICE:-}" ] && ! has_systemd; then
+  manual_linux_install
+  exit 0
+fi
+
+[ "$(id -u)" = 0 ] || die "this needs root. Put sudo before sh at the end of the command: ... | sudo sh"
 
 # --- uninstall ---------------------------------------------------------------------------
 if [ "${1:-}" = uninstall ]; then
   say "Stopping and removing Roon Site Bridge"
   if [ "$OS" = linux ]; then
-    systemctl disable --now roon-site-bridge 2>/dev/null || true
+    if has_systemd; then
+      systemctl disable --now roon-site-bridge 2>/dev/null || true
+    fi
   else
     launchctl bootout "system/$LAUNCHD_LABEL" 2>/dev/null || true
   fi
@@ -61,7 +233,8 @@ if [ "${1:-}" = uninstall ]; then
     say "Your config (sites, keys, devices) is saved in $ROOT_HOME/roon-site-bridge-config.json"
   fi
   if [ "$OS" = linux ]; then
-    rm -f "$UNIT"; systemctl daemon-reload
+    rm -f "$UNIT"
+    if has_systemd; then systemctl daemon-reload; fi
   else
     rm -f "$PLIST"
   fi
@@ -75,14 +248,7 @@ if [ -f "$DIR/config.json" ] && grep -q '"role": *"agent"' "$DIR/config.json"; t
   die "this machine is an AGENT. Agents are installed and updated from the hub's web admin (Sites page), not with this script."
 fi
 
-case "$(uname -m)" in
-  x86_64|amd64) ARCH=amd64 ;;
-  aarch64|arm64) ARCH=arm64 ;;
-  armv7*|armv8l)
-    [ "$OS" = linux ] || die "unsupported CPU $(uname -m) on $OS"
-    ARCH=armv7 ;;
-  *) die "unsupported CPU $(uname -m): builds exist for x86_64, arm64 and Linux armv7" ;;
-esac
+detect_arch
 
 if [ "$OS" = linux ]; then
   IFACE=$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1); exit}}')
@@ -105,17 +271,7 @@ else
 fi
 
 # --- download ----------------------------------------------------------------------------
-NAME="roon-site-bridge-$OS-$ARCH.tar.gz"
-if [ "$VERSION" = latest ]; then BASE="https://github.com/$REPO/releases/latest/download"
-else BASE="https://github.com/$REPO/releases/download/v${VERSION#v}"; fi
-T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-say "Downloading $NAME ($VERSION)"
-fetch "$BASE/$NAME" "$T/$NAME" || die "download failed: $BASE/$NAME (does this machine have internet access?)"
-fetch "$BASE/SHA256SUMS" "$T/SHA256SUMS" || die "download failed: SHA256SUMS"
-(cd "$T" && grep " $NAME\$" SHA256SUMS | check_sha) || die "checksum mismatch: the download is damaged, try again"
-tar -xzf "$T/$NAME" -C "$T" roon-site-bridge
-"$T/roon-site-bridge" version >/dev/null || die "the downloaded program doesn't run on this machine"
-NEW=$("$T/roon-site-bridge" version)
+download_binary
 
 mkdir -p "$DIR"
 if [ -f "$DIR/roon-site-bridge" ]; then

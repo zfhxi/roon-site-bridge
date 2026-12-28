@@ -267,7 +267,8 @@ func (w *webUI) siteSave(rw http.ResponseWriter, r *http.Request, _ *session) {
 }
 
 func (w *webUI) siteDelete(rw http.ResponseWriter, r *http.Request, _ *session) {
-	w.editSites(rw, r, r.FormValue("site"), "Removed site %s. Its agent will stop working; uninstall it there with: curl -fsSL https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh | sudo sh -s uninstall",
+	uninstallCmd := fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/%s/main/install.sh | sudo sh -s uninstall", effectiveReleaseRepo())
+	w.editSites(rw, r, r.FormValue("site"), "Removed site %s. Its agent will stop working; uninstall it there with: "+strings.ReplaceAll(uninstallCmd, "%", "%%"),
 		func(sites []Site, i int) []Site { return append(sites[:i], sites[i+1:]...) })
 }
 
@@ -493,7 +494,7 @@ func (w *webUI) agentInstall(rw http.ResponseWriter, r *http.Request) {
 	rw.Header().Set("Cache-Control", "no-store")
 	installTmpl.Execute(rw, map[string]string{
 		"Site": st.cfg.Name, "SitePath": url.PathEscape(st.cfg.Name), "Hub": w.h.webURL(), "Token": installToken(st.key),
-		"AgentIP": host, "OS": runtime.GOOS, "Arch": runtime.GOARCH, "Unit": serviceUnit, "Plist": launchdPlist, "Version": version, "ReleaseBase": releaseBase,
+		"AgentIP": host, "OS": runtime.GOOS, "Arch": runtime.GOARCH, "Unit": serviceUnit, "Plist": launchdPlist, "Version": version, "ReleaseBase": releaseBaseURL(),
 	})
 	w.h.events.add(st.cfg.Name, "Agent installer for %s fetched by %s", st.cfg.Name, clientIP(r))
 }

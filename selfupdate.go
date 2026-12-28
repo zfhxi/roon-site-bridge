@@ -200,7 +200,20 @@ func (a *Agent) swapIn(exe, tmp, want string) error {
 
 // --- GitHub Releases (for agents on a different CPU than the hub) ---
 
-const releaseBase = "https://github.com/adresner/roon-site-bridge/releases/download"
+// releaseRepo is the GitHub "owner/repo" used for cross-OS/CPU agent downloads and updates.
+// Release builds inject it via -ldflags="-X main.releaseRepo=owner/repo"; RSB_REPO overrides at runtime.
+var releaseRepo = "adresner/roon-site-bridge"
+
+func effectiveReleaseRepo() string {
+	if r := strings.TrimSpace(os.Getenv("RSB_REPO")); r != "" {
+		return strings.Trim(r, "/")
+	}
+	return strings.Trim(releaseRepo, "/")
+}
+
+func releaseBaseURL() string {
+	return "https://github.com/" + effectiveReleaseRepo() + "/releases/download"
+}
 
 // releaseArch is this build's name in release file names (amd64, arm64, armv7).
 func releaseArch() string {
@@ -214,8 +227,9 @@ func releaseArch() string {
 // the release's SHA256SUMS and returns the roon-site-bridge binary from it.
 func fetchRelease(ver, goos, arch string) ([]byte, error) {
 	cl := http.Client{Timeout: 45 * time.Minute}
+	base := releaseBaseURL()
 	get := func(name string) ([]byte, error) {
-		resp, err := cl.Get(fmt.Sprintf("%s/v%s/%s", releaseBase, ver, name))
+		resp, err := cl.Get(fmt.Sprintf("%s/v%s/%s", base, ver, name))
 		if err != nil {
 			return nil, err
 		}
