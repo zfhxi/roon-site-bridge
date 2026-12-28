@@ -99,6 +99,24 @@ func TestBuildEthernetIPv4(t *testing.T) {
 	}
 }
 
+func TestParseDarwinPermanentMAC(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"Ethernet Address: A4:83:E7:01:02:03 (Device: en0)\n", "a4:83:e7:01:02:03"},
+		{"Ethernet Address: a4:83:e7:1:2:3 (Device: en0)\n", "a4:83:e7:01:02:03"},
+		{"** Error: The parameters were not valid.\n", ""},
+		{"Ethernet Address: (null) (Device: en0)\n", ""},
+		{"Ethernet Address: 00:00:00:00:00:00 (Device: en0)\n", ""},
+		{"Ethernet Address: ff:ff:ff:ff:ff:ff (Device: en0)\n", ""},
+	}
+	for _, tc := range cases {
+		if got := parseDarwinPermanentMAC(tc.in); got != tc.want {
+			t.Errorf("parseDarwinPermanentMAC(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestDarwinLiveSocketsAndRoute(t *testing.T) {
 	iface := defaultRouteIface()
 	if iface == "" {
@@ -130,6 +148,8 @@ func TestDarwinLiveSocketsAndRoute(t *testing.T) {
 	}
 	if mac := localHostMAC(iface); mac == "" {
 		t.Fatalf("localHostMAC(%s) returned empty", iface)
+	} else if perm := permanentMAC(iface); perm != "" && mac != perm {
+		t.Fatalf("localHostMAC(%s) = %s, want permanentMAC %s", iface, mac, perm)
 	}
 	// Verify localHostMAC falls back to hardware MAC even for a L3 tunnel interface (e.g. utun).
 	if mac := localHostMAC("lo0"); mac == "" {

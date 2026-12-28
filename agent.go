@@ -12,11 +12,14 @@ import (
 	"time"
 )
 
+const arpStaleAfter = 3 * time.Minute
+
 type epState struct {
 	Endpoint
-	IPs      []net.IP // bonded Sonos speakers can share one MAC across several IPs
-	advIP    net.IP   // optional VPN/routable IPv4 advertised to the Core instead of LAN IP
-	LastSeen time.Time
+	IPs         []net.IP // bonded Sonos speakers can share one MAC across several IPs
+	advIP       net.IP   // optional VPN/routable IPv4 advertised to the Core instead of LAN IP
+	LastSeen    time.Time
+	lastARPSeen time.Time
 }
 
 // candidate is a Roon-relevant device seen on the LAN that is NOT shared.
@@ -53,14 +56,15 @@ type Agent struct {
 	dd     *dedup
 	sentDD *dedup // packets sent by this agent itself, so listenLoop ignores its own echoes
 
-	mu        sync.Mutex
-	eps       map[string]*epState // by MAC
-	byIP      map[string]*epState
-	macByIP   map[string]string
-	cands     map[string]*candidate // by IP
-	sessions  map[string]*querySession
-	ownPorts  map[uint16]bool // local ports of active querySession sockets
-	gotConfig bool
+	mu           sync.Mutex
+	eps          map[string]*epState // by MAC
+	byIP         map[string]*epState
+	macByIP      map[string]string
+	cands        map[string]*candidate // by IP/proto
+	sessions     map[string]*querySession
+	ownPorts     map[uint16]bool // local ports of active querySession sockets
+	gotConfig    bool
+	lastNetCheck time.Time
 
 	updating      bool
 	lastUpdateTry time.Time
@@ -130,10 +134,11 @@ func (a *Agent) logf(f string, v ...any) {
 }
 
 func (a *Agent) Run() {
-	if a.selfIP != nil && !a.selfIP.Equal(a.lanIP) {
-		a.logf("%s on %s (%s), self %s (%s), hub %s, tunnel %s", version, a.cfg.Interface, a.lanNet, a.selfIP, a.selfMAC, a.hub, a.cfg.TunnelListen)
+	lanIP, lanNet, selfIP, selfMAC := a.netState()
+	if selfIP != nil && !selfIP.Equal(lanIP) {
+		a.logf("%s on %s (%s), self %s (%s), hub %s, tunnel %s", version, a.cfg.Interface, lanNet, selfIP, selfMAC, a.hub, a.cfg.TunnelListen)
 	} else {
-		a.logf("%s on %s (%s), hub %s, tunnel %s", version, a.cfg.Interface, a.lanNet, a.hub, a.cfg.TunnelListen)
+		a.logf("%s on %s (%s), hub %s, tunnel %s", version, a.cfg.Interface, lanNet, a.hub, a.cfg.TunnelListen)
 	}
 	a.resolve(false)
 	go a.heartbeatLoop()
@@ -144,13 +149,154 @@ func (a *Agent) Run() {
 	a.tunnelLoop()
 }
 
-func (a *Agent) isSelfSent(ip net.IP, port uint16, payload []byte) bool {
-	if !ip.Equal(a.selfIP) && !ip.Equal(a.lanIP) {
+func (a *Agent) netState() (lanIP net.IP, lanNet *net.IPNet, selfIP net.IP, selfMAC string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.lanIP, a.lanNet, a.selfIP, a.selfMAC
+}
+
+func sameIPNet(a, b *net.IPNet) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.IP.Equal(b.IP) && string(a.Mask) == string(b.Mask)
+}
+
+func (a *Agent) acceptSource(ip net.IP, lanNet *net.IPNet, selfIP net.IP) bool {
+	return (lanNet != nil && lanNet.Contains(ip)) || ip.Equal(selfIP) || a.isConfiguredAdvIP(ip)
+}
+
+func (a *Agent) maybeRefreshNet() bool {
+	a.mu.Lock()
+	if time.Since(a.lastNetCheck) < 3*time.Second {
+		a.mu.Unlock()
 		return false
 	}
+	a.lastNetCheck = time.Now()
+	a.mu.Unlock()
+	return a.refreshNet()
+}
+
+// refreshNet re-checks the LAN interface IP/subnet and route to the hub so Wi-Fi
+// switches, DHCP changes, or VPN reconnects take effect without restarting the agent.
+func (a *Agent) refreshNet() bool {
 	a.mu.Lock()
+	a.lastNetCheck = time.Now()
+	a.mu.Unlock()
+	newLanIP, newLanNet, err := ifaceIPv4(a.cfg.Interface)
+	if err != nil {
+		newLanIP, newLanNet = nil, nil
+	}
+	var newSelfIP net.IP
+	if a.hub != nil {
+		newSelfIP = localIPFor(a.hub)
+	}
+	if newSelfIP == nil {
+		newSelfIP = newLanIP
+	}
+	return a.applyNetChange(newLanIP, newLanNet, newSelfIP)
+}
+
+func (a *Agent) applyNetChange(newLanIP net.IP, newLanNet *net.IPNet, newSelfIP net.IP) bool {
+	a.mu.Lock()
+	oldLanIP, oldLanNet, oldSelfIP := a.lanIP, a.lanNet, a.selfIP
+	if newLanIP == nil {
+		newLanIP, newLanNet = oldLanIP, oldLanNet
+	}
+	if newSelfIP == nil {
+		if newLanIP != nil {
+			newSelfIP = newLanIP
+		} else {
+			newSelfIP = oldSelfIP
+		}
+	}
+	lanIPChanged := !newLanIP.Equal(oldLanIP)
+	lanNetChanged := !sameIPNet(newLanNet, oldLanNet)
+	selfIPChanged := !newSelfIP.Equal(oldSelfIP)
+	if !lanIPChanged && !lanNetChanged && !selfIPChanged {
+		a.mu.Unlock()
+		return false
+	}
+	a.lanIP, a.lanNet, a.selfIP = newLanIP, newLanNet, newSelfIP
+	// Drop candidates from the previous subnet or matching our own new LAN IP.
+	for k, c := range a.cands {
+		cip := net.ParseIP(c.IP).To4()
+		if cip == nil {
+			continue
+		}
+		if newLanIP != nil && cip.Equal(newLanIP) && !newLanIP.Equal(newSelfIP) {
+			delete(a.cands, k)
+			continue
+		}
+		if newLanNet != nil && !newLanNet.Contains(cip) && !cip.Equal(newSelfIP) && !a.isConfiguredAdvIPLocked(cip) {
+			delete(a.cands, k)
+		}
+	}
+	// Immediately drop cached endpoint IPs that belong to the old subnet or collide with our new LAN IP.
+	for mac, e := range a.eps {
+		if len(e.IPs) == 0 {
+			continue
+		}
+		kept := e.IPs[:0]
+		for _, ip := range e.IPs {
+			if newLanIP != nil && ip.Equal(newLanIP) && mac != a.selfMAC {
+				continue
+			}
+			if newLanNet != nil && !newLanNet.Contains(ip) && !ip.Equal(newSelfIP) && (e.advIP == nil || !ip.Equal(e.advIP)) {
+				continue
+			}
+			kept = append(kept, ip)
+		}
+		if len(kept) == 0 {
+			e.IPs = nil
+		} else {
+			e.IPs = kept
+		}
+	}
+	a.rebuildIndexLocked()
+	a.mu.Unlock()
+
+	a.logf("network changed: %s %v (%v) -> %v (%v), self %v -> %v",
+		a.cfg.Interface, oldLanIP, oldLanNet, newLanIP, newLanNet, oldSelfIP, newSelfIP)
+
+	for _, p := range protocols {
+		c := a.ls[p.ID]
+		if c == nil {
+			continue
+		}
+		if lanIPChanged {
+			if oldLanIP != nil {
+				_ = leaveGroup(c, p.Group, oldLanIP)
+			}
+			if newLanIP != nil {
+				if err := joinGroup(c, p.Group, newLanIP); err != nil && a.cfg.Debug {
+					a.logf("%s rejoin %s on %s: %v", p.Name, p.Group, newLanIP, err)
+				}
+				if p.AskFromPort {
+					_ = multicastOut(c, newLanIP)
+				}
+			}
+		}
+		if selfIPChanged {
+			if oldSelfIP != nil && !oldSelfIP.Equal(oldLanIP) && !oldSelfIP.Equal(newLanIP) {
+				_ = leaveGroup(c, p.Group, oldSelfIP)
+			}
+			if newSelfIP != nil && !newSelfIP.Equal(newLanIP) {
+				_ = joinGroup(c, p.Group, newSelfIP)
+			}
+		}
+	}
+	return true
+}
+
+func (a *Agent) isSelfSent(ip net.IP, port uint16, payload []byte) bool {
+	a.mu.Lock()
+	selfIP, lanIP := a.selfIP, a.lanIP
 	own := a.ownPorts[port]
 	a.mu.Unlock()
+	if !ip.Equal(selfIP) && !ip.Equal(lanIP) {
+		return false
+	}
 	if own {
 		return true
 	}
@@ -174,12 +320,18 @@ func (a *Agent) listenLoop(p *protoDef) {
 		// Only accept packets from our LAN subnet, from this host's own reachable IP,
 		// or from a configured endpoint's explicit advertise_ip (e.g. a Tailscale peer).
 		// Drops loopback (127.0.0.1), local VM/Docker bridges, and unrelated VPN peers.
-		if !a.lanNet.Contains(ip) && !ip.Equal(a.selfIP) && !a.isConfiguredAdvIP(ip) {
-			continue
+		lanIP, lanNet, selfIP, _ := a.netState()
+		if !a.acceptSource(ip, lanNet, selfIP) {
+			if a.maybeRefreshNet() {
+				lanIP, lanNet, selfIP, _ = a.netState()
+			}
+			if !a.acceptSource(ip, lanNet, selfIP) {
+				continue
+			}
 		}
 		// When this host reaches the hub over a separate VPN IP (e.g. Tailscale 100.64.0.3 != en0),
 		// ignore our own LAN IP so local Roon/RAATServer is discovered and shared via selfIP.
-		if ip.Equal(a.lanIP) && !ip.Equal(a.selfIP) {
+		if lanIP != nil && ip.Equal(lanIP) && !ip.Equal(selfIP) {
 			continue
 		}
 		if a.isSelfSent(ip, uint16(src.Port), buf[:n]) {
@@ -187,6 +339,12 @@ func (a *Agent) listenLoop(p *protoDef) {
 		}
 		ep := a.lookupIP(ip)
 		if ep == nil || !ep.Has(p.Name) {
+			// lookupIP may have just refreshed lanIP (e.g. same-subnet DHCP IP change);
+			// re-check so this host's own new LAN IP is never recorded as a candidate.
+			lanIP, _, selfIP, _ = a.netState()
+			if lanIP != nil && ip.Equal(lanIP) && !ip.Equal(selfIP) {
+				continue
+			}
 			a.noteCandidate(p, ip, buf[:n])
 			continue
 		}
@@ -305,12 +463,13 @@ func (a *Agent) deliverToEndpoints(m *Msg) {
 	if len(dst) == 0 {
 		return
 	}
+	lanIP, lanNet, selfIP, _ := a.netState()
 	out := a.ls[p.ID]
 	if p.AskFromPort {
 		// Ask this LAN's group from the shared listener; allowed devices' multicast answers
 		// come back through listenLoop. A question advertises nothing.
-		a.sentDD.mark(a.lanIP, uint16(p.Port), m.Payload)
-		a.sentDD.mark(a.selfIP, uint16(p.Port), m.Payload)
+		a.sentDD.mark(lanIP, uint16(p.Port), m.Payload)
+		a.sentDD.mark(selfIP, uint16(p.Port), m.Payload)
 		if _, err := out.WriteToUDP(m.Payload, &net.UDPAddr{IP: p.Group, Port: p.Port}); err == nil {
 			a.toEP.Add(1)
 		}
@@ -325,7 +484,7 @@ func (a *Agent) deliverToEndpoints(m *Msg) {
 		// to that port. So ask the group from a private socket, and forward only answers from
 		// allowed devices (readSession filters). A question advertises nothing, so no
 		// Core-site device becomes visible on this LAN.
-		s, err := a.session(p, a.lanIP, m.SrcIP, m.SrcPort, false)
+		s, err := a.session(p, lanIP, m.SrcIP, m.SrcPort, false)
 		if err != nil {
 			a.logf("%s session: %v", p.Name, err)
 			return
@@ -343,8 +502,8 @@ func (a *Agent) deliverToEndpoints(m *Msg) {
 	// port instead, the answer reaches the Core at 9003, which it ignores, and after a Core
 	// restart the device stays lost until it searches by itself.
 	lanOut := out
-	if m.SrcPort != uint16(p.Port) {
-		if s, err := a.session(p, a.lanIP, m.SrcIP, m.SrcPort, false); err == nil {
+	if m.SrcPort != uint16(p.Port) && lanIP != nil {
+		if s, err := a.session(p, lanIP, m.SrcIP, m.SrcPort, false); err == nil {
 			lanOut = s.conn
 		} else {
 			a.logf("%s session: %v", p.Name, err)
@@ -352,17 +511,17 @@ func (a *Agent) deliverToEndpoints(m *Msg) {
 	}
 	var vpnOut *net.UDPConn
 	for _, t := range dst {
-		if t.ip.Equal(a.selfIP) {
+		if t.ip.Equal(selfIP) {
 			// Target is this same machine (e.g. Roon/RAATServer running alongside this agent):
 			// bind the query socket to selfIP so replies carry selfIP, and send host-only
 			// multicast (TTL=0, LOOP=1) so all local :9003 listeners receive it despite SO_REUSEPORT.
 			selfOut := out
-			if s, err := a.session(p, a.selfIP, m.SrcIP, m.SrcPort, true); err == nil {
+			if s, err := a.session(p, selfIP, m.SrcIP, m.SrcPort, true); err == nil {
 				selfOut = s.conn
 			} else {
 				a.logf("%s self session: %v", p.Name, err)
 			}
-			a.sentDD.mark(a.selfIP, uint16(p.Port), m.Payload)
+			a.sentDD.mark(selfIP, uint16(p.Port), m.Payload)
 			if _, err := selfOut.WriteToUDP(m.Payload, &net.UDPAddr{IP: p.Group, Port: p.Port}); err == nil {
 				a.toEP.Add(1)
 			}
@@ -375,9 +534,9 @@ func (a *Agent) deliverToEndpoints(m *Msg) {
 			continue
 		}
 		sock := lanOut
-		if !a.lanNet.Contains(t.ip) && a.selfIP != nil && !a.selfIP.Equal(a.lanIP) {
+		if (lanNet == nil || !lanNet.Contains(t.ip)) && selfIP != nil && !selfIP.Equal(lanIP) {
 			if vpnOut == nil {
-				if s, err := a.session(p, a.selfIP, m.SrcIP, m.SrcPort, false); err == nil {
+				if s, err := a.session(p, selfIP, m.SrcIP, m.SrcPort, false); err == nil {
 					vpnOut = s.conn
 				} else {
 					a.logf("%s vpn session: %v", p.Name, err)
@@ -543,6 +702,10 @@ func (a *Agent) applyConfig(p []byte) {
 func (a *Agent) isConfiguredAdvIP(ip net.IP) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.isConfiguredAdvIPLocked(ip)
+}
+
+func (a *Agent) isConfiguredAdvIPLocked(ip net.IP) bool {
 	for _, e := range a.eps {
 		if e.advIP != nil && e.advIP.Equal(ip) {
 			return true
@@ -561,8 +724,10 @@ func (a *Agent) rebuildIndexLocked() {
 			a.byIP[e.advIP.String()] = e
 		}
 	}
-	for ip := range a.byIP {
-		delete(a.cands, ip)
+	for k, c := range a.cands {
+		if ep := a.byIP[c.IP]; ep != nil && ep.Has(c.Proto) {
+			delete(a.cands, k)
+		}
 	}
 }
 
@@ -608,30 +773,43 @@ func ipsString(ips []net.IP) string {
 
 // resolve maps allowed MACs to their current IPs using the neighbor table, plus this
 // agent host's own MAC/IP (so Roon/RAATServer running on the same machine can be shared).
+// It refreshes interface/VPN addresses first so Wi-Fi switches are picked up automatically.
 // If an allowed device is missing, sweep the subnet (at most every 2 minutes) to refresh it.
 func (a *Agent) resolve(forceSweep bool) {
+	a.refreshNet()
+	_, _, selfIP, selfMAC := a.netState()
 	ents, err := readARP(a.cfg.Interface)
-	if err != nil && (a.selfMAC == "" || a.selfIP == nil) {
+	if err != nil && (selfMAC == "" || selfIP == nil) {
 		return
 	}
-	if a.selfMAC != "" && a.selfIP != nil {
-		filtered := ents[:0]
-		dup := false
+	doSweep, sweepNet := a.applyARP(ents, time.Now(), forceSweep)
+	if doSweep && sweepNet != nil {
+		go func() {
+			sweep(sweepNet)
+			time.Sleep(2 * time.Second)
+			a.resolve(false)
+		}()
+	}
+}
+
+func (a *Agent) applyARP(ents []arpEntry, now time.Time, forceSweep bool) (doSweep bool, sweepNet *net.IPNet) {
+	a.mu.Lock()
+	lanIP, lanNet, selfIP, selfMAC := a.lanIP, a.lanNet, a.selfIP, a.selfMAC
+	if selfMAC != "" && selfIP != nil {
+		filtered := make([]arpEntry, 0, len(ents)+1)
 		for _, e := range ents {
-			// When this host reaches the hub over a separate VPN IP (e.g. Tailscale 100.64.0.3),
-			// skip the OS's own permanent ARP entry for lanIP so this host resolves only to selfIP.
-			if !a.selfIP.Equal(a.lanIP) && e.IP.Equal(a.lanIP) {
+			// Always replace the OS's own permanent ARP entry for lanIP with (selfIP, selfMAC),
+			// so macOS Private Wi-Fi Addresses on en0 never leak as a second host entry and
+			// VPN/Tailscale hosts resolve only to selfIP.
+			if lanIP != nil && e.IP.Equal(lanIP) {
 				continue
 			}
-			if e.MAC == a.selfMAC && e.IP.Equal(a.selfIP) {
-				dup = true
+			if e.MAC == selfMAC && e.IP.Equal(selfIP) {
+				continue
 			}
 			filtered = append(filtered, e)
 		}
-		ents = filtered
-		if !dup {
-			ents = append(ents, arpEntry{IP: a.selfIP, MAC: a.selfMAC})
-		}
+		ents = append(filtered, arpEntry{IP: selfIP, MAC: selfMAC})
 	}
 	ipsByMAC := map[string][]net.IP{}
 	macByIP := map[string]string{}
@@ -639,8 +817,7 @@ func (a *Agent) resolve(forceSweep bool) {
 		ipsByMAC[e.MAC] = append(ipsByMAC[e.MAC], e.IP)
 		macByIP[e.IP.String()] = e.MAC
 	}
-	a.mu.Lock()
-	a.lastARP = time.Now()
+	a.lastARP = now
 	a.macByIP = macByIP
 	for _, c := range a.cands {
 		if c.MAC == "" {
@@ -650,34 +827,56 @@ func (a *Agent) resolve(forceSweep bool) {
 	missing := false
 	for mac, e := range a.eps {
 		ips := ipsByMAC[mac]
-		if len(ips) == 0 {
-			if e.advIP == nil {
-				missing = true
+		if len(ips) > 0 {
+			e.lastARPSeen = now
+			if old, cur := ipsString(e.IPs), ipsString(ips); old != cur {
+				if old == "" {
+					a.logf("%s (%s) found at %s", e.Name, mac, cur)
+				} else {
+					a.logf("%s (%s) moved %s -> %s", e.Name, mac, old, cur)
+				}
+				e.IPs = ips
 			}
 			continue
 		}
-		if old, now := ipsString(e.IPs), ipsString(ips); old != now {
-			if old == "" {
-				a.logf("%s (%s) found at %s", e.Name, mac, now)
-			} else {
-				a.logf("%s (%s) moved %s -> %s", e.Name, mac, old, now)
+		if len(e.IPs) > 0 {
+			// Immediately drop IPs that moved to another subnet, collided with this host's LAN IP,
+			// or were reassigned to another MAC.
+			kept := e.IPs[:0]
+			for _, ip := range e.IPs {
+				if lanIP != nil && ip.Equal(lanIP) && mac != selfMAC {
+					continue
+				}
+				if owner := macByIP[ip.String()]; owner != "" && owner != mac {
+					continue
+				}
+				if lanNet != nil && !lanNet.Contains(ip) && !ip.Equal(selfIP) && (e.advIP == nil || !ip.Equal(e.advIP)) {
+					continue
+				}
+				kept = append(kept, ip)
 			}
-			e.IPs = ips
+			if len(kept) == 0 {
+				a.logf("%s (%s) no longer on network", e.Name, mac)
+				e.IPs = nil
+			} else if !e.lastARPSeen.IsZero() && now.Sub(e.lastARPSeen) >= arpStaleAfter {
+				a.logf("%s (%s) no longer on network (was %s)", e.Name, mac, ipsString(kept))
+				e.IPs = nil
+			} else {
+				e.IPs = kept
+			}
+		}
+		if e.advIP == nil {
+			missing = true
 		}
 	}
 	a.rebuildIndexLocked()
-	doSweep := missing && (forceSweep || time.Since(a.lastSweep) > 2*time.Minute)
+	doSweep = missing && lanNet != nil && (forceSweep || now.Sub(a.lastSweep) > 2*time.Minute)
 	if doSweep {
-		a.lastSweep = time.Now()
+		a.lastSweep = now
 	}
+	sweepNet = lanNet
 	a.mu.Unlock()
-	if doSweep {
-		go func() {
-			sweep(a.lanNet)
-			time.Sleep(2 * time.Second)
-			a.resolve(false)
-		}()
-	}
+	return doSweep, sweepNet
 }
 
 func (a *Agent) heartbeatLoop() {
@@ -731,11 +930,18 @@ func (a *Agent) report() map[string]any {
 		}
 		cr = append(cr, candReport{IP: c.IP, MAC: c.MAC, Kind: c.Hint, Proto: c.Proto, Names: c.Names, Packets: c.Count, AgoSec: int(time.Since(c.Last).Seconds())})
 	}
+	lanIPStr, lanNetStr := "", ""
+	if a.lanIP != nil {
+		lanIPStr = a.lanIP.String()
+	}
+	if a.lanNet != nil {
+		lanNetStr = a.lanNet.String()
+	}
 	a.mu.Unlock()
 	sort.Slice(eps, func(i, j int) bool { return eps[i].Name < eps[j].Name })
 	return map[string]any{
-		"site": a.cfg.Site, "version": version, "lan_ip": a.lanIP.String(),
-		"lan_net": a.lanNet.String(), "interface": a.cfg.Interface,
+		"site": a.cfg.Site, "version": version, "lan_ip": lanIPStr,
+		"lan_net": lanNetStr, "interface": a.cfg.Interface,
 		"uptime_sec":        int(time.Since(a.started).Seconds()),
 		"core_discovery_in": a.discIn.Load(),
 		"sent_to_endpoints": a.toEP.Load(),

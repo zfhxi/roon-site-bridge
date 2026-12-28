@@ -370,3 +370,94 @@ func TestAgentObservability(t *testing.T) {
 		t.Fatalf("expected post-reply timeout warn at 35s: warn=%v never=%v", warn, never)
 	}
 }
+
+func TestAgentWiFiSwitchAndStaleARP(t *testing.T) {
+	_, net0, _ := net.ParseCIDR("192.168.0.0/24")
+	_, net1, _ := net.ParseCIDR("192.168.1.0/24")
+	selfMAC := "a4:83:e7:11:22:33"
+	privMAC := "e2:89:29:22:75:c4"
+	speakerMAC := "11:22:33:44:55:66"
+	t0 := time.Now()
+
+	a := &Agent{
+		cfg:     &Config{Site: "MBP", Interface: "en0"},
+		lanIP:   net.IPv4(192, 168, 0, 239).To4(),
+		lanNet:  net0,
+		selfIP:  net.IPv4(100, 64, 0, 3).To4(),
+		selfMAC: selfMAC,
+		eps: map[string]*epState{
+			selfMAC:    {Endpoint: Endpoint{Name: "MacBook Pro", MAC: selfMAC, Protocols: []string{"raat"}}},
+			privMAC:    {Endpoint: Endpoint{Name: "Old Private MAC", MAC: privMAC, Protocols: []string{"raat"}}, IPs: []net.IP{net.IPv4(192, 168, 0, 239).To4()}, lastARPSeen: t0},
+			speakerMAC: {Endpoint: Endpoint{Name: "Holo Red", MAC: speakerMAC, Protocols: []string{"raat"}}},
+		},
+		byIP:    map[string]*epState{},
+		macByIP: map[string]string{},
+		cands: map[string]*candidate{
+			"192.168.0.88/raat": {IP: "192.168.0.88", Proto: "raat"},
+			"192.168.1.88/raat": {IP: "192.168.1.88", Proto: "raat"},
+			"100.64.0.9/raat":   {IP: "100.64.0.9", Proto: "raat"},
+		},
+	}
+
+	// 1. OS ARP lists our own en0 with a Private Wi-Fi MAC; applyARP must replace it with
+	// (selfIP, selfMAC) and clear the stale Private-MAC endpoint's colliding LAN IP.
+	a.applyARP([]arpEntry{
+		{IP: net.IPv4(192, 168, 0, 239).To4(), MAC: privMAC},
+		{IP: net.IPv4(192, 168, 0, 50).To4(), MAC: speakerMAC},
+	}, t0, false)
+	if got := ipsString(a.eps[selfMAC].IPs); got != "100.64.0.3" {
+		t.Fatalf("self endpoint IPs = %q, want 100.64.0.3", got)
+	}
+	if len(a.eps[privMAC].IPs) != 0 {
+		t.Fatalf("stale private-MAC endpoint should clear colliding lanIP, got %v", a.eps[privMAC].IPs)
+	}
+	if got := ipsString(a.eps[speakerMAC].IPs); got != "192.168.0.50" {
+		t.Fatalf("speaker IPs = %q, want 192.168.0.50", got)
+	}
+
+	// 2. Switch Wi-Fi to 192.168.1.88/24 (Tailscale selfIP unchanged at 100.64.0.3).
+	changed := a.applyNetChange(net.IPv4(192, 168, 1, 88).To4(), net1, net.IPv4(100, 64, 0, 3).To4())
+	if !changed {
+		t.Fatal("expected applyNetChange to report change")
+	}
+	if got := ipsString(a.eps[selfMAC].IPs); got != "100.64.0.3" {
+		t.Fatalf("self endpoint should keep 100.64.0.3 across Wi-Fi switch, got %q", got)
+	}
+	if len(a.eps[speakerMAC].IPs) != 0 {
+		t.Fatalf("old-subnet speaker IP should clear immediately on subnet switch, got %v", a.eps[speakerMAC].IPs)
+	}
+	if _, exists := a.cands["192.168.0.88/raat"]; exists {
+		t.Fatal("old-subnet candidate should be pruned on Wi-Fi switch")
+	}
+	if _, exists := a.cands["192.168.1.88/raat"]; exists {
+		t.Fatal("new own lanIP candidate should be pruned on Wi-Fi switch")
+	}
+
+	// 3. Speaker appears on new subnet, then disappears: keep IP briefly (before sweep),
+	// clear after arpStaleAfter.
+	a.applyARP([]arpEntry{{IP: net.IPv4(192, 168, 1, 60).To4(), MAC: speakerMAC}}, t0.Add(time.Minute), false)
+	if got := ipsString(a.eps[speakerMAC].IPs); got != "192.168.1.60" {
+		t.Fatalf("speaker on new subnet = %q, want 192.168.1.60", got)
+	}
+	a.applyARP(nil, t0.Add(2*time.Minute), false)
+	if got := ipsString(a.eps[speakerMAC].IPs); got != "192.168.1.60" {
+		t.Fatalf("idle speaker should not flicker before arpStaleAfter, got %q", got)
+	}
+	a.applyARP(nil, t0.Add(time.Minute+arpStaleAfter+time.Second), false)
+	if len(a.eps[speakerMAC].IPs) != 0 {
+		t.Fatalf("speaker missing past arpStaleAfter should clear, got %v", a.eps[speakerMAC].IPs)
+	}
+
+	// 4. Direct LAN / site-to-site VPN mode (selfIP == lanIP): even when en0 uses a Private
+	// Wi-Fi MAC in ARP, the host resolves only under its stable selfMAC.
+	a.applyNetChange(net.IPv4(192, 168, 1, 88).To4(), net1, net.IPv4(192, 168, 1, 88).To4())
+	a.applyARP([]arpEntry{
+		{IP: net.IPv4(192, 168, 1, 88).To4(), MAC: "9e:54:7e:2a:bb:c5"},
+	}, t0.Add(10*time.Minute), false)
+	if got := ipsString(a.eps[selfMAC].IPs); got != "192.168.1.88" {
+		t.Fatalf("direct-LAN self endpoint IPs = %q, want 192.168.1.88", got)
+	}
+	if got := a.macByIP["192.168.1.88"]; got != selfMAC {
+		t.Fatalf("macByIP[192.168.1.88] = %q, want %q", got, selfMAC)
+	}
+}

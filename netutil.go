@@ -97,6 +97,27 @@ func joinGroup(c *net.UDPConn, group, ifaceIP net.IP) error {
 	return serr
 }
 
+func leaveGroup(c *net.UDPConn, group, ifaceIP net.IP) error {
+	if c == nil || group == nil || ifaceIP == nil {
+		return nil
+	}
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var serr error
+	err = raw.Control(func(fd uintptr) {
+		mreq := &syscall.IPMreq{}
+		copy(mreq.Multiaddr[:], group.To4())
+		copy(mreq.Interface[:], ifaceIP.To4())
+		serr = syscall.SetsockoptIPMreq(int(fd), syscall.IPPROTO_IP, syscall.IP_DROP_MEMBERSHIP, mreq)
+	})
+	if err != nil {
+		return err
+	}
+	return serr
+}
+
 // multicastOut makes multicast sent on c leave via ifaceIP and stay on the local link (TTL 1).
 func multicastOut(c *net.UDPConn, ifaceIP net.IP) error {
 	raw, err := c.SyscallConn()
@@ -164,11 +185,17 @@ func localIPFor(dst *net.UDPAddr) net.IP {
 }
 
 // localHostMAC returns a stable 6-byte hardware MAC identifying this machine, preferring
-// iface, then the default-route interface, then the first active non-loopback interface.
-// This lets an agent on a Layer-3 tunnel (e.g. Tailscale utun) or sharing itself be tracked
-// by MAC in the hub UI.
+// the burn-in hardware MAC (so macOS Private Wi-Fi Address changes across SSIDs don't
+// alter this host's identity), then the interface's active MAC across iface, the
+// default-route interface, and active non-loopback interfaces.
 func localHostMAC(iface string) string {
-	for _, name := range []string{iface, defaultRouteIface()} {
+	candidates := []string{iface, defaultRouteIface()}
+	for _, name := range candidates {
+		if m := permanentMAC(name); m != "" {
+			return m
+		}
+	}
+	for _, name := range candidates {
 		if name == "" {
 			continue
 		}

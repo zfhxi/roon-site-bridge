@@ -64,6 +64,30 @@ func parseDarwinDefaultRoute(out string) string {
 	return ""
 }
 
+// permanentMAC returns the burn-in hardware MAC of iface on macOS via networksetup.
+// On macOS Sequoia+, net.InterfaceByName(iface).HardwareAddr returns the per-SSID
+// randomized Private Wi-Fi Address, whereas networksetup -getmacaddress returns the
+// stable hardware address that does not change when switching Wi-Fi networks.
+func permanentMAC(iface string) string {
+	if iface == "" {
+		return ""
+	}
+	out, err := exec.Command("/usr/sbin/networksetup", "-getmacaddress", iface).Output()
+	if err != nil {
+		return ""
+	}
+	return parseDarwinPermanentMAC(string(out))
+}
+
+func parseDarwinPermanentMAC(out string) string {
+	for _, f := range strings.Fields(out) {
+		if mac, ok := padDarwinMAC(f); ok && mac != "00:00:00:00:00:00" && mac != "ff:ff:ff:ff:ff:ff" {
+			return mac
+		}
+	}
+	return ""
+}
+
 // rawSender sends UDP datagrams with an arbitrary (spoofed) source address.
 // Needs root. Used only by the hub, only on its own LAN.
 type rawSender struct {

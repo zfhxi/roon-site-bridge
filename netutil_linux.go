@@ -56,6 +56,10 @@ func defaultRouteIface() string {
 	return defaultIfaceName()
 }
 
+// permanentMAC returns an OS-queried burn-in hardware MAC when available.
+// On Linux, net.InterfaceByName already exposes the interface's hardware address.
+func permanentMAC(iface string) string { return "" }
+
 // rawSender sends UDP datagrams with an arbitrary (spoofed) source address.
 // Needs root / CAP_NET_RAW. Used only by the hub, only on its own LAN.
 type rawSender struct {
