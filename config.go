@@ -57,14 +57,130 @@ func checkTCPPort(s string) error {
 }
 
 // Endpoint is a device at a remote site that is allowed to talk to the Core.
-// Devices are identified by MAC so DHCP address changes don't break the allow-list.
+// Devices are identified by MAC (plus optional AltMACs when Private Wi-Fi Address
+// changes across SSIDs), or by AdvertiseIP alone for Tailscale/VPN devices.
 type Endpoint struct {
 	Name        string   `json:"name"`
-	MAC         string   `json:"mac"`
+	MAC         string   `json:"mac,omitempty"`          // primary MAC; optional when AdvertiseIP is set
+	AltMACs     []string `json:"alt_macs,omitempty"`     // additional MACs for the same device (e.g. other Wi-Fi SSIDs)
 	Protocols   []string `json:"protocols"`              // "raat" (Roon Ready, Roon apps), "sonos", "airplay"
 	Paused      bool     `json:"paused,omitempty"`       // kept in the list but not shared (not sent to the agent)
 	StandIn     string   `json:"stand_in,omitempty"`     // AirPlay: address on the hub's LAN that stands in for this device
 	AdvertiseIP string   `json:"advertise_ip,omitempty"` // optional VPN/routable IPv4 reported to the Core instead of the device's LAN IP
+}
+
+// Key returns a stable site-unique identifier for this endpoint: primary MAC if set,
+// otherwise "ip:<AdvertiseIP>" for VPN-IP-only endpoints.
+func (e Endpoint) Key() string {
+	if e.MAC != "" {
+		return e.MAC
+	}
+	if e.AdvertiseIP != "" {
+		return "ip:" + e.AdvertiseIP
+	}
+	return ""
+}
+
+// AllMACs returns the deduplicated list of normalized MACs belonging to this endpoint.
+func (e Endpoint) AllMACs() []string {
+	var out []string
+	seen := map[string]bool{}
+	if e.MAC != "" {
+		seen[e.MAC] = true
+		out = append(out, e.MAC)
+	}
+	for _, m := range e.AltMACs {
+		if m != "" && !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (e Endpoint) HasMAC(mac string) bool {
+	if mac == "" {
+		return false
+	}
+	if e.MAC == mac {
+		return true
+	}
+	for _, m := range e.AltMACs {
+		if m == mac {
+			return true
+		}
+	}
+	return false
+}
+
+// Normalize validates and normalizes MAC, AltMACs, and AdvertiseIP in place.
+// If MAC is empty but AltMACs is non-empty, the first AltMAC is promoted to MAC.
+func (e *Endpoint) Normalize() error {
+	if m := strings.TrimSpace(e.MAC); m != "" {
+		nm, err := normMAC(m)
+		if err != nil {
+			return err
+		}
+		e.MAC = nm
+	} else {
+		e.MAC = ""
+	}
+	seen := map[string]bool{}
+	if e.MAC != "" {
+		seen[e.MAC] = true
+	}
+	var alts []string
+	for _, raw := range e.AltMACs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		nm, err := normMAC(raw)
+		if err != nil {
+			return err
+		}
+		if e.MAC == "" {
+			e.MAC = nm
+			seen[nm] = true
+			continue
+		}
+		if !seen[nm] {
+			seen[nm] = true
+			alts = append(alts, nm)
+		}
+	}
+	e.AltMACs = alts
+	if adv := strings.TrimSpace(e.AdvertiseIP); adv != "" {
+		ip := net.ParseIP(adv).To4()
+		if ip == nil {
+			return fmt.Errorf("bad advertise_ip %q", adv)
+		}
+		e.AdvertiseIP = ip.String()
+	} else {
+		e.AdvertiseIP = ""
+	}
+	if e.MAC == "" && e.AdvertiseIP == "" {
+		return fmt.Errorf("needs a MAC address or a VPN/reachable IP")
+	}
+	return nil
+}
+
+func parseMACList(raw string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	for _, f := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	}) {
+		m, err := normMAC(f)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[m] {
+			seen[m] = true
+			out = append(out, m)
+		}
+	}
+	return out, nil
 }
 
 func (e Endpoint) Has(proto string) bool {
@@ -163,22 +279,28 @@ func LoadConfigBytes(b []byte, path string) (*Config, error) {
 			if _, err := net.ResolveUDPAddr("udp4", s.Agent); err != nil {
 				return nil, fmt.Errorf("site %s agent: %w", s.Name, err)
 			}
+			seenMACs := map[string]string{}
+			seenAdv := map[string]string{}
 			for j := range s.Endpoints {
-				m, err := normMAC(s.Endpoints[j].MAC)
-				if err != nil {
-					return nil, fmt.Errorf("site %s endpoint %s: %w", s.Name, s.Endpoints[j].Name, err)
+				ep := &s.Endpoints[j]
+				if err := ep.Normalize(); err != nil {
+					return nil, fmt.Errorf("site %s endpoint %s: %w", s.Name, ep.Name, err)
 				}
-				s.Endpoints[j].MAC = m
-				if adv := strings.TrimSpace(s.Endpoints[j].AdvertiseIP); adv != "" {
-					ip := net.ParseIP(adv).To4()
-					if ip == nil {
-						return nil, fmt.Errorf("site %s endpoint %s: bad advertise_ip %q", s.Name, s.Endpoints[j].Name, adv)
+				for _, m := range ep.AllMACs() {
+					if prev, dup := seenMACs[m]; dup {
+						return nil, fmt.Errorf("site %s endpoint %s: MAC %s already used by %s", s.Name, ep.Name, m, prev)
 					}
-					s.Endpoints[j].AdvertiseIP = ip.String()
+					seenMACs[m] = ep.Name
 				}
-				for _, p := range s.Endpoints[j].Protocols {
+				if ep.AdvertiseIP != "" {
+					if prev, dup := seenAdv[ep.AdvertiseIP]; dup {
+						return nil, fmt.Errorf("site %s endpoint %s: advertise_ip %s already used by %s", s.Name, ep.Name, ep.AdvertiseIP, prev)
+					}
+					seenAdv[ep.AdvertiseIP] = ep.Name
+				}
+				for _, p := range ep.Protocols {
 					if !validProto(p) {
-						return nil, fmt.Errorf("site %s endpoint %s: unknown protocol %q (use raat, sonos or airplay)", s.Name, s.Endpoints[j].Name, p)
+						return nil, fmt.Errorf("site %s endpoint %s: unknown protocol %q (use raat, sonos or airplay)", s.Name, ep.Name, p)
 					}
 				}
 			}

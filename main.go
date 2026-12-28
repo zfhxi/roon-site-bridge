@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-var version = "0.9.4.2"
+var version = "0.9.4.3"
 
 var hub *Hub
 
@@ -145,6 +145,13 @@ func printStatus(addr string) int {
 		fmt.Printf("\n  site %-8s %-22s %s\n", s.Name, s.Agent, state)
 		fmt.Printf("    core->site %d   site->core %d   rejected %d\n", s.Out, s.In, s.Rejected)
 		for _, e := range s.Agent2.Endpoints {
+			id := e.MAC
+			if id == "" {
+				id = e.Key
+			}
+			if len(e.AltMACs) > 0 {
+				id = fmt.Sprintf("%s (+%d)", id, len(e.AltMACs))
+			}
 			ip, seen := strings.Join(e.IPs, ","), "never"
 			if ip == "" {
 				ip = "(not found)"
@@ -152,7 +159,7 @@ func printStatus(addr string) int {
 			if e.LastSeenSec >= 0 {
 				seen = fmt.Sprintf("%ds ago", e.LastSeenSec)
 			}
-			fmt.Printf("    shared  %-18s %s  %-15s %v  last heard %s\n", e.Name, e.MAC, ip, e.Protocols, seen)
+			fmt.Printf("    shared  %-18s %-21s  %-15s %v  last heard %s\n", e.Name, id, ip, e.Protocols, seen)
 		}
 		for _, c := range s.Agent2.NotShare {
 			mac := c.MAC

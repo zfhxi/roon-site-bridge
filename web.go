@@ -105,6 +105,7 @@ func (h *Hub) webServer() {
 	mux.HandleFunc("GET /{$}", w.auth(w.dashboard))
 	mux.HandleFunc("GET /device", w.auth(w.devicePage))
 	mux.HandleFunc("POST /device/save", w.auth(w.deviceSave))
+	mux.HandleFunc("POST /device/merge", w.auth(w.deviceMerge))
 	mux.HandleFunc("POST /device/delete", w.auth(w.deviceDelete))
 	mux.HandleFunc("POST /device/toggle", w.auth(w.deviceToggle))
 	mux.HandleFunc("POST /device/pause", w.auth(w.devicePause))
@@ -272,10 +273,11 @@ func (w *webUI) logout(rw http.ResponseWriter, r *http.Request, _ *session) {
 // --- views ---
 
 type epView struct {
-	Name, MAC, LastHeard, StandIn, AdvertiseIP string
-	IPs                                        []string
-	Protocols                                  []string
-	Heard, Paused                              bool
+	Key, Name, MAC, LastHeard, StandIn, AdvertiseIP string
+	AltMACs                                         []string
+	IPs                                             []string
+	Protocols                                       []string
+	Heard, Paused                                   bool
 }
 
 type siteView struct {
@@ -298,15 +300,31 @@ func (w *webUI) sites() []siteView {
 		}
 		rep := map[string]epReport{}
 		for _, e := range s.report.Endpoints {
-			rep[e.MAC] = e
+			if e.Key != "" {
+				rep[e.Key] = e
+			}
+			if e.MAC != "" {
+				rep[e.MAC] = e
+			}
 		}
-		shared := map[string]bool{} // "mac/proto" already shared
+		sharedMAC := map[string]bool{} // "mac/proto" already shared
+		sharedIP := map[string]bool{}  // "advertise_ip/proto" already shared
 		for _, e := range eps {
 			for _, p := range e.Protocols {
-				shared[e.MAC+"/"+p] = true
+				for _, m := range e.AllMACs() {
+					sharedMAC[m+"/"+p] = true
+				}
+				if e.AdvertiseIP != "" {
+					sharedIP[e.AdvertiseIP+"/"+p] = true
+				}
 			}
-			ev := epView{Name: e.Name, MAC: e.MAC, Protocols: e.Protocols, LastHeard: "never", Paused: e.Paused, StandIn: e.StandIn, AdvertiseIP: e.AdvertiseIP}
-			if r, ok := rep[e.MAC]; ok {
+			k := e.Key()
+			ev := epView{Key: k, Name: e.Name, MAC: e.MAC, AltMACs: e.AltMACs, Protocols: e.Protocols, LastHeard: "never", Paused: e.Paused, StandIn: e.StandIn, AdvertiseIP: e.AdvertiseIP}
+			r, ok := rep[k]
+			if !ok && e.MAC != "" {
+				r, ok = rep[e.MAC]
+			}
+			if ok {
 				ev.IPs = r.IPs
 				if r.LastSeenSec >= 0 {
 					ev.Heard, ev.LastHeard = true, fmtAgo(r.LastSeenSec)
@@ -318,9 +336,10 @@ func (w *webUI) sites() []siteView {
 			if c.Proto == "" {
 				c.Proto = kindProto(c.Kind)
 			}
-			if c.MAC == "" || !shared[c.MAC+"/"+c.Proto] {
-				v.NotShared = append(v.NotShared, c)
+			if (c.MAC != "" && sharedMAC[c.MAC+"/"+c.Proto]) || (c.IP != "" && sharedIP[c.IP+"/"+c.Proto]) {
+				continue
 			}
+			v.NotShared = append(v.NotShared, c)
 		}
 		sort.SliceStable(v.NotShared, func(i, j int) bool { return v.NotShared[i].Kind < v.NotShared[j].Kind })
 		s.mu.Unlock()
@@ -421,7 +440,7 @@ func (w *webUI) site(name string) *siteState {
 	return nil
 }
 
-// devicePage: edit a shared device (?site&mac), or add one (?site[&mac&kind&ip] prefilled from "seen").
+// devicePage: edit a shared device (?site&key&edit=1), or add/merge one (?site[&mac&kind&ip] prefilled from "seen").
 func (w *webUI) devicePage(rw http.ResponseWriter, r *http.Request, s *session) {
 	q := r.URL.Query()
 	st := w.site(q.Get("site"))
@@ -429,12 +448,17 @@ func (w *webUI) devicePage(rw http.ResponseWriter, r *http.Request, s *session) 
 		http.Error(rw, "unknown site", http.StatusNotFound)
 		return
 	}
+	eps := st.endpoints()
 	data := map[string]any{"Site": st.cfg.Name, "IP": q.Get("ip"), "Err": q.Get("err")}
-	mac := q.Get("mac")
+	key := q.Get("key")
+	if key == "" {
+		key = q.Get("mac")
+	}
 	if q.Get("edit") == "1" {
-		for _, e := range st.endpoints() {
-			if e.MAC == mac {
-				data["Edit"], data["OrigMAC"], data["Name"], data["MAC"], data["Protocols"], data["AdvertiseIP"] = true, e.MAC, e.Name, e.MAC, e.Protocols, e.AdvertiseIP
+		for _, e := range eps {
+			if e.Key() == key || (key != "" && e.HasMAC(key)) {
+				data["Edit"], data["OrigKey"], data["Name"], data["MAC"], data["AltMACs"], data["Protocols"], data["AdvertiseIP"] =
+					true, e.Key(), e.Name, e.MAC, strings.Join(e.AltMACs, ", "), e.Protocols, e.AdvertiseIP
 			}
 		}
 		if data["Edit"] == nil {
@@ -442,18 +466,52 @@ func (w *webUI) devicePage(rw http.ResponseWriter, r *http.Request, s *session) 
 			return
 		}
 	} else {
+		mac := q.Get("mac")
 		name := q.Get("name")
-		data["MAC"], data["Protocols"], data["Name"] = mac, []string{kindProto(q.Get("kind"))}, name
-		// Adding a protocol to a device that's already shared: edit that entry instead.
-		for _, e := range st.endpoints() {
-			if e.MAC != "" && e.MAC == mac {
-				data["Edit"], data["OrigMAC"], data["Name"], data["AdvertiseIP"] = true, e.MAC, e.Name, e.AdvertiseIP
-				data["Protocols"] = append(append([]string(nil), e.Protocols...), kindProto(q.Get("kind")))
+		proto := kindProto(q.Get("kind"))
+		data["MAC"], data["Protocols"], data["Name"] = mac, []string{proto}, name
+		if q.Get("kind") != "" {
+			data["MergeProto"] = proto
+		}
+		// Adding a protocol to a device that's already shared (primary or alt MAC): edit that entry instead.
+		for _, e := range eps {
+			if mac != "" && e.HasMAC(mac) {
+				data["Edit"], data["OrigKey"], data["Name"], data["MAC"], data["AltMACs"], data["AdvertiseIP"] =
+					true, e.Key(), e.Name, e.MAC, strings.Join(e.AltMACs, ", "), e.AdvertiseIP
+				protos := append([]string(nil), e.Protocols...)
+				if !e.Has(proto) {
+					protos = append(protos, proto)
+				}
+				data["Protocols"] = protos
 			}
+		}
+		if data["Edit"] == nil && len(eps) > 0 {
+			type mergeTarget struct {
+				Key, Name, Summary string
+			}
+			var targets []mergeTarget
+			for _, e := range eps {
+				sum := e.MAC
+				if sum == "" {
+					sum = "VPN " + e.AdvertiseIP
+				} else if len(e.AltMACs) > 0 {
+					sum = fmt.Sprintf("%s +%d", e.MAC, len(e.AltMACs))
+				}
+				targets = append(targets, mergeTarget{Key: e.Key(), Name: e.Name, Summary: sum})
+			}
+			sort.Slice(targets, func(i, j int) bool { return strings.ToLower(targets[i].Name) < strings.ToLower(targets[j].Name) })
+			data["MergeTargets"] = targets
 		}
 	}
 	data["AllProtocols"] = allProtos()
 	w.render(rw, "device", s, data)
+}
+
+func formEndpointKey(r *http.Request) string {
+	if k := strings.TrimSpace(r.FormValue("key")); k != "" {
+		return k
+	}
+	return strings.TrimSpace(r.FormValue("mac"))
 }
 
 func allProtos() []map[string]string {
@@ -477,12 +535,12 @@ func (w *webUI) deviceToggle(rw http.ResponseWriter, r *http.Request, _ *session
 		http.Error(rw, "bad request", http.StatusBadRequest)
 		return
 	}
-	mac := r.FormValue("mac")
+	key := formEndpointKey(r)
 	var name string
 	on := false
 	err := w.h.editEndpoints(st, func(eps []Endpoint) ([]Endpoint, error) {
 		for i, e := range eps {
-			if e.MAC != mac {
+			if e.Key() != key {
 				continue
 			}
 			name = e.Name
@@ -522,11 +580,11 @@ func (w *webUI) devicePause(rw http.ResponseWriter, r *http.Request, _ *session)
 		http.Error(rw, "unknown site", http.StatusNotFound)
 		return
 	}
-	mac, pause := r.FormValue("mac"), r.FormValue("paused") == "1"
+	key, pause := formEndpointKey(r), r.FormValue("paused") == "1"
 	var name string
 	err := w.h.editEndpoints(st, func(eps []Endpoint) ([]Endpoint, error) {
 		for i, e := range eps {
-			if e.MAC == mac {
+			if e.Key() == key {
 				name = e.Name
 				eps[i].Paused = pause
 				return eps, nil
@@ -564,12 +622,15 @@ func (w *webUI) deviceSave(rw http.ResponseWriter, r *http.Request, _ *session) 
 		http.Error(rw, "unknown site", http.StatusNotFound)
 		return
 	}
-	orig := r.FormValue("orig_mac")
+	orig := strings.TrimSpace(r.FormValue("orig_key"))
+	if orig == "" {
+		orig = strings.TrimSpace(r.FormValue("orig_mac"))
+	}
 	back := func(m string) {
 		v := url.Values{"site": {st.cfg.Name}, "mac": {r.FormValue("mac")}, "err": {m}}
 		if orig != "" {
 			v.Set("edit", "1")
-			v.Set("mac", orig)
+			v.Set("key", orig)
 		}
 		http.Redirect(rw, r, "/device?"+v.Encode(), http.StatusSeeOther)
 	}
@@ -578,9 +639,16 @@ func (w *webUI) deviceSave(rw http.ResponseWriter, r *http.Request, _ *session) 
 		back("Give the device a name (up to 60 characters).")
 		return
 	}
-	mac, err := normMAC(r.FormValue("mac"))
+	macRaw := strings.TrimSpace(r.FormValue("mac"))
+	if macRaw != "" {
+		if _, err := normMAC(macRaw); err != nil {
+			back("That MAC address doesn't look right. Use the form aa:bb:cc:dd:ee:ff, or leave blank when VPN / reachable IP is set.")
+			return
+		}
+	}
+	altMACs, err := parseMACList(r.FormValue("alt_macs"))
 	if err != nil {
-		back("That MAC address doesn't look right. Use the form aa:bb:cc:dd:ee:ff.")
+		back("Additional MAC addresses must be comma- or space-separated MACs like aa:bb:cc:dd:ee:ff.")
 		return
 	}
 	advIP := strings.TrimSpace(r.FormValue("advertise_ip"))
@@ -602,20 +670,33 @@ func (w *webUI) deviceSave(rw http.ResponseWriter, r *http.Request, _ *session) 
 		back("Pick at least one protocol.")
 		return
 	}
-	ep := Endpoint{Name: name, MAC: mac, Protocols: protos, AdvertiseIP: advIP}
+	ep := Endpoint{Name: name, MAC: macRaw, AltMACs: altMACs, Protocols: protos, AdvertiseIP: advIP}
+	if err := ep.Normalize(); err != nil {
+		back("Enter a MAC address or a VPN / reachable IP.")
+		return
+	}
 	verb := "shared"
 	err = w.h.editEndpoints(st, func(eps []Endpoint) ([]Endpoint, error) {
 		for _, e := range eps {
-			if e.MAC == mac && e.MAC != orig {
-				return nil, fmt.Errorf("%s is already shared at %s as %q.", mac, st.cfg.Name, e.Name)
+			if e.Key() == orig {
+				continue
+			}
+			for _, m := range ep.AllMACs() {
+				if e.HasMAC(m) {
+					return nil, fmt.Errorf("%s is already shared at %s as %q.", m, st.cfg.Name, e.Name)
+				}
+			}
+			if ep.AdvertiseIP != "" && e.AdvertiseIP == ep.AdvertiseIP {
+				return nil, fmt.Errorf("VPN IP %s is already shared at %s as %q.", ep.AdvertiseIP, st.cfg.Name, e.Name)
 			}
 		}
 		if orig == "" {
 			return append(eps, ep), nil
 		}
 		for i, e := range eps {
-			if e.MAC == orig {
+			if e.Key() == orig {
 				ep.Paused = e.Paused
+				ep.StandIn = e.StandIn
 				eps[i] = ep
 				verb = "updated"
 				return eps, nil
@@ -627,8 +708,58 @@ func (w *webUI) deviceSave(rw http.ResponseWriter, r *http.Request, _ *session) 
 		back(err.Error())
 		return
 	}
-	w.h.events.add(st.cfg.Name, "Admin %s %s (%s) at %s: %s", verb, name, mac, st.cfg.Name, protoList(protos))
+	w.h.events.add(st.cfg.Name, "Admin %s %s (%s) at %s: %s", verb, name, ep.Key(), st.cfg.Name, protoList(protos))
 	http.Redirect(rw, r, "/?msg="+url.QueryEscape(fmt.Sprintf("%s %s at %s.", strings.ToUpper(verb[:1])+verb[1:], name, st.cfg.Name)), http.StatusSeeOther)
+}
+
+// deviceMerge attaches a newly observed MAC (e.g. a Private Wi-Fi Address from another SSID)
+// onto an existing shared device instead of creating a duplicate entry.
+func (w *webUI) deviceMerge(rw http.ResponseWriter, r *http.Request, _ *session) {
+	st := w.site(r.FormValue("site"))
+	if st == nil {
+		http.Error(rw, "unknown site", http.StatusNotFound)
+		return
+	}
+	target := strings.TrimSpace(r.FormValue("target"))
+	mac, err := normMAC(r.FormValue("mac"))
+	if err != nil {
+		http.Redirect(rw, r, "/device?"+url.Values{"site": {st.cfg.Name}, "mac": {r.FormValue("mac")}, "err": {"Enter a valid MAC address to merge."}}.Encode(), http.StatusSeeOther)
+		return
+	}
+	proto := strings.TrimSpace(r.FormValue("proto"))
+	var name string
+	err = w.h.editEndpoints(st, func(eps []Endpoint) ([]Endpoint, error) {
+		for _, e := range eps {
+			if e.Key() != target && e.HasMAC(mac) {
+				return nil, fmt.Errorf("%s is already on %q", mac, e.Name)
+			}
+		}
+		for i := range eps {
+			if eps[i].Key() != target {
+				continue
+			}
+			name = eps[i].Name
+			if eps[i].MAC == "" {
+				eps[i].MAC = mac
+			} else if !eps[i].HasMAC(mac) {
+				eps[i].AltMACs = append(eps[i].AltMACs, mac)
+			}
+			if proto != "" && validProto(proto) && !eps[i].Has(proto) {
+				eps[i].Protocols = append(eps[i].Protocols, proto)
+			}
+			if err := eps[i].Normalize(); err != nil {
+				return nil, err
+			}
+			return eps, nil
+		}
+		return nil, fmt.Errorf("target device not found")
+	})
+	if err != nil {
+		http.Redirect(rw, r, "/device?"+url.Values{"site": {st.cfg.Name}, "mac": {mac}, "err": {"Could not merge: " + err.Error() + "."}}.Encode(), http.StatusSeeOther)
+		return
+	}
+	w.h.events.add(st.cfg.Name, "Admin merged MAC %s into %s at %s", mac, name, st.cfg.Name)
+	backToSite(rw, r, st.cfg.Name, fmt.Sprintf("Merged %s into %s.", mac, name))
 }
 
 func (w *webUI) deviceDelete(rw http.ResponseWriter, r *http.Request, _ *session) {
@@ -637,11 +768,11 @@ func (w *webUI) deviceDelete(rw http.ResponseWriter, r *http.Request, _ *session
 		http.Error(rw, "unknown site", http.StatusNotFound)
 		return
 	}
-	mac := r.FormValue("mac")
+	key := formEndpointKey(r)
 	var name string
 	err := w.h.editEndpoints(st, func(eps []Endpoint) ([]Endpoint, error) {
 		for i, e := range eps {
-			if e.MAC == mac {
+			if e.Key() == key {
 				name = e.Name
 				return append(eps[:i], eps[i+1:]...), nil
 			}
@@ -652,7 +783,7 @@ func (w *webUI) deviceDelete(rw http.ResponseWriter, r *http.Request, _ *session
 		http.Redirect(rw, r, "/?msg="+url.QueryEscape("Not removed: "+err.Error()), http.StatusSeeOther)
 		return
 	}
-	w.h.events.add(st.cfg.Name, "Admin stopped sharing %s (%s) at %s", name, mac, st.cfg.Name)
+	w.h.events.add(st.cfg.Name, "Admin stopped sharing %s (%s) at %s", name, key, st.cfg.Name)
 	http.Redirect(rw, r, "/?msg="+url.QueryEscape(fmt.Sprintf("Stopped sharing %s at %s.", name, st.cfg.Name)), http.StatusSeeOther)
 }
 

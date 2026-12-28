@@ -2,9 +2,16 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"html/template"
 	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -459,5 +466,250 @@ func TestAgentWiFiSwitchAndStaleARP(t *testing.T) {
 	}
 	if got := a.macByIP["192.168.1.88"]; got != selfMAC {
 		t.Fatalf("macByIP[192.168.1.88] = %q, want %q", got, selfMAC)
+	}
+}
+
+func TestVPNOnlyAndMultiMACConfigAndAgent(t *testing.T) {
+	keyHex := "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+	raw := []byte(`{"role":"hub","core_ips":["192.168.22.249"],"sites":[{"name":"MBP","agent":"100.64.0.3:9005","key":"` + keyHex + `","endpoints":[` +
+		`{"name":"iPhone VPN","protocols":["raat"],"advertise_ip":"100.64.0.5"},` +
+		`{"name":"iPad","mac":"E2:89:29:22:75:C4","alt_macs":["9e:54:7e:2a:bb:c5","e2:89:29:22:75:c4"],"protocols":["raat","airplay"]},` +
+		`{"name":"Promoted","alt_macs":["aa:bb:cc:dd:ee:01","aa:bb:cc:dd:ee:02"],"protocols":["raat"]}` +
+		`]}]}`)
+	cfg, err := LoadConfigBytes(raw, "multi.json")
+	if err != nil {
+		t.Fatalf("LoadConfigBytes valid: %v", err)
+	}
+	eps := cfg.Sites[0].Endpoints
+	if eps[0].Key() != "ip:100.64.0.5" || eps[0].MAC != "" || eps[0].AdvertiseIP != "100.64.0.5" {
+		t.Fatalf("vpn-only endpoint = %+v", eps[0])
+	}
+	if eps[1].MAC != "e2:89:29:22:75:c4" || len(eps[1].AltMACs) != 1 || eps[1].AltMACs[0] != "9e:54:7e:2a:bb:c5" {
+		t.Fatalf("multi-mac endpoint = %+v", eps[1])
+	}
+	if eps[2].MAC != "aa:bb:cc:dd:ee:01" || len(eps[2].AltMACs) != 1 || eps[2].AltMACs[0] != "aa:bb:cc:dd:ee:02" {
+		t.Fatalf("promoted alt_macs endpoint = %+v", eps[2])
+	}
+
+	// Reject neither MAC nor advertise_ip, duplicate MAC across alt_macs, and duplicate advertise_ip.
+	for _, tc := range []struct {
+		name string
+		eps  string
+	}{
+		{"neither", `[{"name":"Empty","protocols":["raat"]}]`},
+		{"dup-alt-mac", `[{"name":"A","mac":"e2:89:29:22:75:c4","alt_macs":["9e:54:7e:2a:bb:c5"],"protocols":["raat"]},{"name":"B","mac":"9e:54:7e:2a:bb:c5","protocols":["raat"]}]`},
+		{"dup-adv-ip", `[{"name":"A","advertise_ip":"100.64.0.5","protocols":["raat"]},{"name":"B","mac":"11:22:33:44:55:66","advertise_ip":"100.64.0.5","protocols":["raat"]}]`},
+	} {
+		bad := []byte(`{"role":"hub","core_ips":["192.168.22.249"],"sites":[{"name":"MBP","agent":"100.64.0.3:9005","key":"` + keyHex + `","endpoints":` + tc.eps + `}]}`)
+		if _, err := LoadConfigBytes(bad, tc.name+".json"); err == nil {
+			t.Errorf("case %s: expected LoadConfigBytes error", tc.name)
+		}
+	}
+
+	// Agent applyConfig + applyARP + report for VPN-only and multi-MAC endpoints.
+	_, net0, _ := net.ParseCIDR("192.168.0.0/24")
+	_, net1, _ := net.ParseCIDR("192.168.1.0/24")
+	a := &Agent{
+		cfg:       &Config{Site: "MBP", Interface: "nonexistent0"},
+		lanIP:     net.IPv4(192, 168, 0, 10).To4(),
+		lanNet:    net0,
+		selfIP:    net.IPv4(100, 64, 0, 3).To4(),
+		selfMAC:   "a4:83:e7:00:00:01",
+		lastSweep: time.Now(), // prevent background sweep goroutine during unit test
+		eps:       map[string]*epState{},
+		byIP:      map[string]*epState{},
+		macByIP:   map[string]string{},
+		cands:     map[string]*candidate{},
+	}
+	payload, _ := json.Marshal(map[string]any{"endpoints": eps[:2]})
+	a.applyConfig(payload)
+	if a.byIP["100.64.0.5"] == nil || a.byIP["100.64.0.5"].Name != "iPhone VPN" {
+		t.Fatalf("vpn-only endpoint not indexed by advIP: %+v", a.byIP)
+	}
+
+	t0 := time.Now()
+	// Wi-Fi 1: iPad appears with primary MAC.
+	doSweep, _ := a.applyARP([]arpEntry{{IP: net.IPv4(192, 168, 0, 20).To4(), MAC: "e2:89:29:22:75:c4"}}, t0, false)
+	if doSweep {
+		t.Fatal("vpn-only endpoint must not trigger LAN sweep")
+	}
+	if got := ipsString(a.eps[eps[1].Key()].IPs); got != "192.168.0.20" {
+		t.Fatalf("iPad Wi-Fi 1 IP = %q, want 192.168.0.20", got)
+	}
+
+	// Wi-Fi 2: iPad appears with alt MAC on new subnet -> same endpoint resolves seamlessly.
+	a.applyNetChange(net.IPv4(192, 168, 1, 10).To4(), net1, net.IPv4(100, 64, 0, 3).To4())
+	a.applyARP([]arpEntry{{IP: net.IPv4(192, 168, 1, 30).To4(), MAC: "9e:54:7e:2a:bb:c5"}}, t0.Add(time.Minute), false)
+	if got := ipsString(a.eps[eps[1].Key()].IPs); got != "192.168.1.30" {
+		t.Fatalf("iPad Wi-Fi 2 alt-MAC IP = %q, want 192.168.1.30", got)
+	}
+	if a.byIP["192.168.1.30"] != a.eps[eps[1].Key()] {
+		t.Fatal("byIP did not point to merged multi-MAC endpoint")
+	}
+
+	// Verify report emits Key for VPN-only endpoint and AltMACs for multi-MAC endpoint.
+	rep := a.report()
+	epReps := rep["endpoints"].([]epReport)
+	if len(epReps) != 2 {
+		t.Fatalf("report endpoints len = %d, want 2", len(epReps))
+	}
+	byName := map[string]epReport{}
+	for _, r := range epReps {
+		byName[r.Name] = r
+	}
+	if byName["iPhone VPN"].Key != "ip:100.64.0.5" || byName["iPhone VPN"].MAC != "" {
+		t.Fatalf("vpn-only epReport = %+v", byName["iPhone VPN"])
+	}
+	if len(byName["iPad"].AltMACs) != 1 || byName["iPad"].AltMACs[0] != "9e:54:7e:2a:bb:c5" {
+		t.Fatalf("multi-mac epReport = %+v", byName["iPad"])
+	}
+}
+
+func TestWebDeviceVPNOnlyAndMerge(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	keyHex := "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+	initCfg := `{"role":"hub","core_ips":["192.168.22.249"],"sites":[{"name":"MBP","agent":"100.64.0.3:9005","key":"` + keyHex + `","endpoints":[]}]}`
+	if err := os.WriteFile(cfgPath, []byte(initCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tunConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tunConn.Close()
+	agentAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9005}
+	key, _ := parseKey(keyHex)
+	st := &siteState{
+		cfg:  Site{Name: "MBP", Agent: "100.64.0.3:9005", Key: keyHex, Endpoints: []Endpoint{}},
+		key:  key,
+		addr: agentAddr,
+	}
+	autoUpdate := false
+	h := &Hub{
+		cfg:     &Config{Role: "hub", CoreIPs: []string{"192.168.22.249"}, AgentAutoUpdate: &autoUpdate, Sites: []Site{st.cfg}},
+		cfgPath: cfgPath,
+		sites:   []*siteState{st},
+		tun:     tunConn,
+		events:  newEventLog(50),
+		si:      newStandInMgr(&Hub{}),
+		started: time.Now(),
+	}
+	h.si.h = h
+	w := &webUI{h: h, tmpl: map[string]*template.Template{}}
+	funcs := template.FuncMap{
+		"ago": fmtAgo, "since": func(t time.Time) string { return "now" },
+		"clock": func(t time.Time) string { return "00:00:00" }, "proto": protoLabel,
+		"join": strings.Join, "contains": strings.Contains,
+		"has": func(list []string, s string) bool {
+			for _, x := range list {
+				if x == s {
+					return true
+				}
+			}
+			return false
+		},
+	}
+	for _, page := range []string{"dashboard", "device"} {
+		w.tmpl[page] = template.Must(template.New("layout.html").Funcs(funcs).ParseFS(webFS, "web/layout.html", "web/"+page+".html"))
+	}
+	sess := &session{csrf: "tok"}
+
+	post := func(handler func(http.ResponseWriter, *http.Request, *session), vals url.Values) *httptest.ResponseRecorder {
+		vals.Set("csrf", "tok")
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(vals.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		handler(rec, req, sess)
+		return rec
+	}
+
+	// 1. Add VPN-IP-only device (blank MAC, advertise_ip=100.64.0.5).
+	rec := post(w.deviceSave, url.Values{
+		"site": {"MBP"}, "name": {"iPhone 16"}, "mac": {""}, "advertise_ip": {"100.64.0.5"}, "protocols": {"raat"},
+	})
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "Shared+iPhone+16") {
+		t.Fatalf("vpn-only save failed: code=%d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	if eps := st.endpoints(); len(eps) != 1 || eps[0].Key() != "ip:100.64.0.5" {
+		t.Fatalf("unexpected endpoints after vpn-only save: %+v", eps)
+	}
+
+	// 2. Toggle AirPlay on and pause/resume VPN-IP-only device by key.
+	post(w.deviceToggle, url.Values{"site": {"MBP"}, "key": {"ip:100.64.0.5"}, "proto": {"airplay"}})
+	if !st.endpoints()[0].Has("airplay") {
+		t.Fatal("deviceToggle by key failed for vpn-only endpoint")
+	}
+	post(w.devicePause, url.Values{"site": {"MBP"}, "key": {"ip:100.64.0.5"}, "paused": {"1"}})
+	if !st.endpoints()[0].Paused {
+		t.Fatal("devicePause by key failed for vpn-only endpoint")
+	}
+
+	// 3. Add a MAC device, then merge a second MAC into it.
+	post(w.deviceSave, url.Values{
+		"site": {"MBP"}, "name": {"MacBook Pro"}, "mac": {"e2:89:29:22:75:c4"}, "protocols": {"raat"},
+	})
+	rec = post(w.deviceMerge, url.Values{
+		"site": {"MBP"}, "target": {"e2:89:29:22:75:c4"}, "mac": {"9e:54:7e:2a:bb:c5"}, "proto": {"airplay"},
+	})
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "Merged+9e%3A54%3A7e%3A2a%3Abb%3Ac5+into+MacBook+Pro") {
+		t.Fatalf("merge failed: code=%d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	var mbp Endpoint
+	for _, e := range st.endpoints() {
+		if e.Name == "MacBook Pro" {
+			mbp = e
+		}
+	}
+	if !mbp.HasMAC("9e:54:7e:2a:bb:c5") || !mbp.Has("airplay") {
+		t.Fatalf("merged endpoint = %+v", mbp)
+	}
+
+	// 4. Verify NotShared hides merged alt MAC and VPN-IP-only advertise_ip, and templates render cleanly.
+	st.mu.Lock()
+	st.report = agentReport{
+		Endpoints: []epReport{{Key: "ip:100.64.0.5", Name: "iPhone 16", LastSeenSec: 5}},
+		NotShared: []candReport{
+			{IP: "192.168.1.30", MAC: "9e:54:7e:2a:bb:c5", Kind: "Roon", Proto: "raat"},
+			{IP: "100.64.0.5", MAC: "", Kind: "Roon", Proto: "raat"},
+			{IP: "192.168.1.99", MAC: "aa:bb:cc:dd:ee:99", Kind: "Roon", Proto: "raat"},
+		},
+	}
+	st.mu.Unlock()
+	sv := w.sites()
+	if len(sv[0].NotShared) != 1 || sv[0].NotShared[0].MAC != "aa:bb:cc:dd:ee:99" {
+		t.Fatalf("expected merged alt MAC and VPN IP to be hidden from NotShared, got %+v", sv[0].NotShared)
+	}
+
+	// Render dashboard and device (add + merge + edit) pages to verify templates.
+	for _, u := range []string{
+		"/",
+		"/device?site=MBP&mac=aa:bb:cc:dd:ee:99&kind=Roon&ip=192.168.1.99",
+		"/device?site=MBP&key=ip:100.64.0.5&edit=1",
+		"/device?site=MBP&key=e2:89:29:22:75:c4&edit=1",
+	} {
+		req := httptest.NewRequest(http.MethodGet, u, nil)
+		rr := httptest.NewRecorder()
+		if u == "/" {
+			w.dashboard(rr, req, sess)
+		} else {
+			w.devicePage(rr, req, sess)
+		}
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET %s -> %d: %s", u, rr.Code, rr.Body.String())
+		}
+	}
+	// Verify merge UI appears on add page for a new MAC.
+	req := httptest.NewRequest(http.MethodGet, "/device?site=MBP&mac=aa:bb:cc:dd:ee:99&kind=Roon", nil)
+	rr := httptest.NewRecorder()
+	w.devicePage(rr, req, sess)
+	if !strings.Contains(rr.Body.String(), "/device/merge") || !strings.Contains(rr.Body.String(), "MacBook Pro") {
+		t.Fatal("expected merge form on /device page for new MAC")
+	}
+
+	// 5. Delete VPN-IP-only device by key.
+	post(w.deviceDelete, url.Values{"site": {"MBP"}, "key": {"ip:100.64.0.5"}})
+	if len(st.endpoints()) != 1 || st.endpoints()[0].Name != "MacBook Pro" {
+		t.Fatalf("delete by key failed, remaining = %+v", st.endpoints())
 	}
 }

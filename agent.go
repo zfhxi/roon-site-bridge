@@ -233,13 +233,13 @@ func (a *Agent) applyNetChange(newLanIP net.IP, newLanNet *net.IPNet, newSelfIP 
 		}
 	}
 	// Immediately drop cached endpoint IPs that belong to the old subnet or collide with our new LAN IP.
-	for mac, e := range a.eps {
+	for _, e := range a.eps {
 		if len(e.IPs) == 0 {
 			continue
 		}
 		kept := e.IPs[:0]
 		for _, ip := range e.IPs {
-			if newLanIP != nil && ip.Equal(newLanIP) && mac != a.selfMAC {
+			if newLanIP != nil && ip.Equal(newLanIP) && !e.HasMAC(a.selfMAC) {
 				continue
 			}
 			if newLanNet != nil && !newLanNet.Contains(ip) && !ip.Equal(newSelfIP) && (e.advIP == nil || !ip.Equal(e.advIP)) {
@@ -662,25 +662,29 @@ func (a *Agent) applyConfig(p []byte) {
 	a.mu.Lock()
 	changed := !a.gotConfig || len(c.Endpoints) != len(a.eps)
 	next := map[string]*epState{}
+	var valid []Endpoint
 	for _, e := range c.Endpoints {
-		mac, err := normMAC(e.MAC)
-		if err != nil {
+		if err := e.Normalize(); err != nil {
 			continue
 		}
-		e.MAC = mac
-		advIP := net.ParseIP(strings.TrimSpace(e.AdvertiseIP)).To4()
-		if advIP != nil {
-			e.AdvertiseIP = advIP.String()
+		k := e.Key()
+		var advIP net.IP
+		if e.AdvertiseIP != "" {
+			advIP = net.ParseIP(e.AdvertiseIP).To4()
 		}
-		if old, ok := a.eps[mac]; ok {
-			if strings.Join(old.Protocols, ",") != strings.Join(e.Protocols, ",") || old.Name != e.Name || old.AdvertiseIP != e.AdvertiseIP {
+		valid = append(valid, e)
+		if old, ok := a.eps[k]; ok {
+			if strings.Join(old.Protocols, ",") != strings.Join(e.Protocols, ",") ||
+				old.Name != e.Name ||
+				old.AdvertiseIP != e.AdvertiseIP ||
+				strings.Join(old.AllMACs(), ",") != strings.Join(e.AllMACs(), ",") {
 				changed = true
 			}
 			old.Endpoint = e
 			old.advIP = advIP
-			next[mac] = old
+			next[k] = old
 		} else {
-			next[mac] = &epState{Endpoint: e, advIP: advIP}
+			next[k] = &epState{Endpoint: e, advIP: advIP}
 			changed = true
 		}
 	}
@@ -688,10 +692,17 @@ func (a *Agent) applyConfig(p []byte) {
 	a.rebuildIndexLocked()
 	a.mu.Unlock()
 	if changed {
-		for _, e := range c.Endpoints {
-			if e.AdvertiseIP != "" {
+		for _, e := range valid {
+			switch {
+			case e.MAC == "":
+				a.logf("allowed: %s (VPN %s) %v", e.Name, e.AdvertiseIP, e.Protocols)
+			case len(e.AltMACs) > 0 && e.AdvertiseIP != "":
+				a.logf("allowed: %s (%s +%d MAC, via %s) %v", e.Name, e.MAC, len(e.AltMACs), e.AdvertiseIP, e.Protocols)
+			case len(e.AltMACs) > 0:
+				a.logf("allowed: %s (%s +%d MAC) %v", e.Name, e.MAC, len(e.AltMACs), e.Protocols)
+			case e.AdvertiseIP != "":
 				a.logf("allowed: %s (%s, via %s) %v", e.Name, e.MAC, e.AdvertiseIP, e.Protocols)
-			} else {
+			default:
 				a.logf("allowed: %s (%s) %v", e.Name, e.MAC, e.Protocols)
 			}
 		}
@@ -825,15 +836,31 @@ func (a *Agent) applyARP(ents []arpEntry, now time.Time, forceSweep bool) (doSwe
 		}
 	}
 	missing := false
-	for mac, e := range a.eps {
-		ips := ipsByMAC[mac]
+	for _, e := range a.eps {
+		macs := e.AllMACs()
+		if len(macs) == 0 {
+			// VPN-IP-only endpoint (no MAC): reached directly via e.advIP.
+			e.IPs = nil
+			continue
+		}
+		var ips []net.IP
+		seenIP := map[string]bool{}
+		for _, m := range macs {
+			for _, ip := range ipsByMAC[m] {
+				if !seenIP[ip.String()] {
+					seenIP[ip.String()] = true
+					ips = append(ips, ip)
+				}
+			}
+		}
+		id := e.Key()
 		if len(ips) > 0 {
 			e.lastARPSeen = now
 			if old, cur := ipsString(e.IPs), ipsString(ips); old != cur {
 				if old == "" {
-					a.logf("%s (%s) found at %s", e.Name, mac, cur)
+					a.logf("%s (%s) found at %s", e.Name, id, cur)
 				} else {
-					a.logf("%s (%s) moved %s -> %s", e.Name, mac, old, cur)
+					a.logf("%s (%s) moved %s -> %s", e.Name, id, old, cur)
 				}
 				e.IPs = ips
 			}
@@ -844,10 +871,10 @@ func (a *Agent) applyARP(ents []arpEntry, now time.Time, forceSweep bool) (doSwe
 			// or were reassigned to another MAC.
 			kept := e.IPs[:0]
 			for _, ip := range e.IPs {
-				if lanIP != nil && ip.Equal(lanIP) && mac != selfMAC {
+				if lanIP != nil && ip.Equal(lanIP) && !e.HasMAC(selfMAC) {
 					continue
 				}
-				if owner := macByIP[ip.String()]; owner != "" && owner != mac {
+				if owner := macByIP[ip.String()]; owner != "" && !e.HasMAC(owner) {
 					continue
 				}
 				if lanNet != nil && !lanNet.Contains(ip) && !ip.Equal(selfIP) && (e.advIP == nil || !ip.Equal(e.advIP)) {
@@ -856,10 +883,10 @@ func (a *Agent) applyARP(ents []arpEntry, now time.Time, forceSweep bool) (doSwe
 				kept = append(kept, ip)
 			}
 			if len(kept) == 0 {
-				a.logf("%s (%s) no longer on network", e.Name, mac)
+				a.logf("%s (%s) no longer on network", e.Name, id)
 				e.IPs = nil
 			} else if !e.lastARPSeen.IsZero() && now.Sub(e.lastARPSeen) >= arpStaleAfter {
-				a.logf("%s (%s) no longer on network (was %s)", e.Name, mac, ipsString(kept))
+				a.logf("%s (%s) no longer on network (was %s)", e.Name, id, ipsString(kept))
 				e.IPs = nil
 			} else {
 				e.IPs = kept
@@ -887,8 +914,10 @@ func (a *Agent) heartbeatLoop() {
 }
 
 type epReport struct {
+	Key         string   `json:"key,omitempty"`
 	Name        string   `json:"name"`
-	MAC         string   `json:"mac"`
+	MAC         string   `json:"mac,omitempty"`
+	AltMACs     []string `json:"alt_macs,omitempty"`
 	IPs         []string `json:"ips,omitempty"`
 	Protocols   []string `json:"protocols"`
 	LastSeenSec int      `json:"last_seen_sec"` // -1 = never
@@ -908,7 +937,7 @@ func (a *Agent) report() map[string]any {
 	a.mu.Lock()
 	var eps []epReport
 	for _, e := range a.eps {
-		r := epReport{Name: e.Name, MAC: e.MAC, Protocols: e.Protocols, LastSeenSec: -1}
+		r := epReport{Key: e.Key(), Name: e.Name, MAC: e.MAC, AltMACs: e.AltMACs, Protocols: e.Protocols, LastSeenSec: -1}
 		for _, ip := range e.IPs {
 			r.IPs = append(r.IPs, ip.String())
 		}

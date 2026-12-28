@@ -253,16 +253,17 @@ func (s *siteState) standInFor(ip net.IP) net.IP {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ipStr := ip.String()
-	mac := ""
+	key, mac := "", ""
 	for _, r := range s.report.Endpoints {
 		for _, x := range r.IPs {
 			if x == ipStr {
-				mac = r.MAC
+				key, mac = r.Key, r.MAC
 			}
 		}
 	}
 	for _, e := range s.cfg.Endpoints {
-		if (e.MAC == mac && mac != "" || e.AdvertiseIP == ipStr) && e.StandIn != "" && !e.Paused && e.Has("airplay") {
+		match := (key != "" && e.Key() == key) || (mac != "" && e.HasMAC(mac)) || e.AdvertiseIP == ipStr
+		if match && e.StandIn != "" && !e.Paused && e.Has("airplay") {
 			return net.ParseIP(e.StandIn).To4()
 		}
 	}

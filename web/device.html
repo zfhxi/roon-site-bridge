@@ -1,6 +1,24 @@
 {{define "title"}}{{if .Edit}}Edit{{else}}Share{{end}} device · Roon Site Bridge{{end}}
 {{define "content"}}
 <p><a href="/">← Sites</a></p>
+{{if and (not .Edit) .MAC .MergeTargets}}
+<section class="card narrow">
+  <h2>Same device on another Wi‑Fi?</h2>
+  <p class="muted small">Attach <span class="mono">{{.MAC}}</span> to an already-shared device at {{.Site}} instead of creating a duplicate entry.</p>
+  <form method="post" action="/device/merge" class="row-form">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="site" value="{{.Site}}">
+    <input type="hidden" name="mac" value="{{.MAC}}">
+    <input type="hidden" name="proto" value="{{.MergeProto}}">
+    <label>Existing device
+      <select name="target" required>
+        {{range .MergeTargets}}<option value="{{.Key}}">{{.Name}} ({{.Summary}})</option>{{end}}
+      </select>
+    </label>
+    <button class="primary">Merge MAC</button>
+  </form>
+</section>
+{{end}}
 <section class="card narrow">
   <h1>{{if .Edit}}Edit {{.Name}}{{else}}Share a device{{end}} <span class="muted">at {{.Site}}</span></h1>
   {{if .Err}}<p class="err">{{.Err}}</p>{{end}}
@@ -8,12 +26,14 @@
   <form method="post" action="/device/save" class="stack">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <input type="hidden" name="site" value="{{.Site}}">
-    <input type="hidden" name="orig_mac" value="{{.OrigMAC}}">
+    <input type="hidden" name="orig_key" value="{{.OrigKey}}">
     <label>Name <input name="name" value="{{.Name}}" maxlength="60" required placeholder="e.g. Living Room Mac"></label>
-    <label>MAC address <input name="mac" value="{{.MAC}}" class="mono" required placeholder="aa:bb:cc:dd:ee:ff">
-      <span class="hint">The bridge follows the device by MAC, so DHCP address changes don't matter. iPhones: set Private Wi‑Fi Address to Fixed or Off for this network.</span></label>
+    <label>MAC address <span class="muted">(optional if VPN IP is set)</span> <input name="mac" value="{{.MAC}}" class="mono" placeholder="aa:bb:cc:dd:ee:ff">
+      <span class="hint">The bridge follows the device by MAC on the LAN, so DHCP changes don't matter. Leave blank for a Tailscale/VPN-only device that switches Wi‑Fi or cellular networks.</span></label>
+    <label>Additional MAC addresses <span class="muted">(optional)</span> <input name="alt_macs" value="{{.AltMACs}}" class="mono" placeholder="11:22:33:44:55:66, ...">
+      <span class="hint">Extra MACs for the same device (comma- or space-separated), e.g. Private Wi‑Fi Addresses from other Wi‑Fi networks.</span></label>
     <label>VPN / reachable IP <span class="muted">(optional)</span> <input name="advertise_ip" value="{{.AdvertiseIP}}" class="mono" placeholder="e.g. 100.64.0.5">
-      <span class="hint">Leave blank on a routed site-to-site VPN. Set this to the device's Tailscale/VPN IP when the Core cannot route to this site's LAN subnet directly.</span></label>
+      <span class="hint">Leave blank on a routed site-to-site VPN. Set this to the device's fixed Tailscale/VPN IP when the Core cannot route to this LAN directly (MAC can then be left blank).</span></label>
     <fieldset>
       <legend>Protocols</legend>
       {{$p := .Protocols}}
@@ -31,7 +51,7 @@
   <form method="post" action="/device/delete" class="danger-zone" data-confirm="Stop sharing {{.Name}}? The Core will stop seeing it once Roon notices.">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <input type="hidden" name="site" value="{{.Site}}">
-    <input type="hidden" name="mac" value="{{.OrigMAC}}">
+    <input type="hidden" name="key" value="{{.OrigKey}}">
     <button class="danger">Stop sharing</button>
   </form>
   {{end}}

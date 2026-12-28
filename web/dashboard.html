@@ -59,12 +59,12 @@
     <tbody>
     {{range .Shared}}{{$ep := .}}
     <tr{{if .Paused}} class="paused"{{end}}>
-      <td data-l="Device"><strong>{{.Name}}</strong>{{if .Paused}} <span class="pill">paused</span>{{end}}<br><span class="mono muted">{{.MAC}}</span></td>
+      <td data-l="Device"><strong>{{.Name}}</strong>{{if .Paused}} <span class="pill">paused</span>{{end}}<br>{{if .MAC}}<span class="mono muted">{{.MAC}}</span>{{if .AltMACs}} <span class="muted small" title="Additional MACs: {{join .AltMACs ", "}}">(+{{len .AltMACs}})</span>{{end}}{{else}}<span class="muted small">VPN IP only</span>{{end}}</td>
       <td data-l="Protocols"><div class="chips">
         {{range $.AllProtos}}{{$on := has $ep.Protocols .ID}}
         <form method="post" action="/device/toggle" class="inline">
           <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="site" value="{{$site}}">
-          <input type="hidden" name="mac" value="{{$ep.MAC}}"><input type="hidden" name="proto" value="{{.ID}}">
+          <input type="hidden" name="key" value="{{$ep.Key}}"><input type="hidden" name="proto" value="{{.ID}}">
           <button class="chip {{.ID}}{{if $on}} on{{end}}" aria-pressed="{{if $on}}true{{else}}false{{end}}"
             title="{{if $on}}Click to stop sharing {{$ep.Name}} as {{.Label}}{{else}}Click to share {{$ep.Name}} as {{.Label}}{{end}}">{{.Label}}</button>
         </form>{{end}}
@@ -74,10 +74,10 @@
       <td class="right actions">
         <form method="post" action="/device/pause" class="inline">
           <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="site" value="{{$site}}">
-          <input type="hidden" name="mac" value="{{.MAC}}"><input type="hidden" name="paused" value="{{if .Paused}}0{{else}}1{{end}}">
+          <input type="hidden" name="key" value="{{.Key}}"><input type="hidden" name="paused" value="{{if .Paused}}0{{else}}1{{end}}">
           <button class="btn">{{if .Paused}}Resume{{else}}Pause{{end}}</button>
         </form>
-        <a class="btn" href="/device?site={{$site}}&amp;mac={{.MAC}}&amp;edit=1">Edit</a>
+        <a class="btn" href="/device?site={{$site}}&amp;key={{.Key}}&amp;edit=1">Edit</a>
       </td>
     </tr>
     {{end}}
@@ -106,7 +106,7 @@
   </div>
   {{else}}<p class="muted small">Nothing else heard recently. Roon apps and devices show up here while they search for a Core.</p>{{end}}
 
-  <p><a class="btn" href="/device?site={{.Name}}">+ Add a device by MAC</a> <a class="btn" href="/sites?show={{.Name}}#s-{{.Name}}">Manage site</a></p>
+  <p><a class="btn" href="/device?site={{.Name}}">+ Add a device</a> <a class="btn" href="/sites?show={{.Name}}#s-{{.Name}}">Manage site</a></p>
 </section>
 {{end}}
 
