@@ -57,8 +57,15 @@ func TestDedup(t *testing.T) {
 	if d.dup(ip, 1, []byte("x")) || !d.dup(ip, 1, []byte("x")) || d.dup(ip, 2, []byte("x")) {
 		t.Fatal("dedup logic")
 	}
+	if d.has(ip, 3, []byte("y")) {
+		t.Fatal("unexpected has")
+	}
+	d.mark(ip, 3, []byte("y"))
+	if !d.has(ip, 3, []byte("y")) {
+		t.Fatal("expected has after mark")
+	}
 	time.Sleep(120 * time.Millisecond)
-	if d.dup(ip, 1, []byte("x")) {
+	if d.dup(ip, 1, []byte("x")) || d.has(ip, 3, []byte("y")) {
 		t.Fatal("dedup window")
 	}
 }
@@ -74,12 +81,94 @@ func TestPassword(t *testing.T) {
 }
 
 func TestSumsList(t *testing.T) {
-	sums := []byte("abc123  roon-site-bridge-linux-arm64.tar.gz\nDEF456 *roon-site-bridge-linux-armv7.tar.gz\n")
-	if !sumsList(sums, "roon-site-bridge-linux-arm64.tar.gz", "ABC123") || !sumsList(sums, "roon-site-bridge-linux-armv7.tar.gz", "def456") {
+	sums := []byte("abc123  roon-site-bridge-linux-arm64.tar.gz\nDEF456 *roon-site-bridge-linux-armv7.tar.gz\n7890ab  roon-site-bridge-darwin-arm64.tar.gz\n")
+	if !sumsList(sums, "roon-site-bridge-linux-arm64.tar.gz", "ABC123") || !sumsList(sums, "roon-site-bridge-linux-armv7.tar.gz", "def456") || !sumsList(sums, "roon-site-bridge-darwin-arm64.tar.gz", "7890AB") {
 		t.Fatal("expected matches")
 	}
 	if sumsList(sums, "roon-site-bridge-linux-arm64.tar.gz", "def456") || sumsList(sums, "roon-site-bridge-linux-amd64.tar.gz", "abc123") {
 		t.Fatal("unexpected match")
+	}
+}
+
+func TestUpdateOfferMatchesLocal(t *testing.T) {
+	// Legacy Linux hub omits OS field -> must match linux/arm64, NOT darwin/arm64.
+	legacy := &updateOffer{Version: "0.9.4", Arch: "arm64"}
+	if !legacy.matchesLocal("linux", "arm64") {
+		t.Fatal("legacy offer should match linux/arm64")
+	}
+	if legacy.matchesLocal("darwin", "arm64") {
+		t.Fatal("legacy linux offer must not match darwin/arm64")
+	}
+	mac := &updateOffer{Version: "0.9.5", OS: "darwin", Arch: "arm64"}
+	if !mac.matchesLocal("darwin", "arm64") || mac.matchesLocal("linux", "arm64") || mac.matchesLocal("darwin", "amd64") {
+		t.Fatal("darwin/arm64 offer matching wrong")
+	}
+}
+
+func TestAgentInstallTemplateRenders(t *testing.T) {
+	var b bytes.Buffer
+	err := installTmpl.Execute(&b, map[string]string{
+		"Site": "Office", "SitePath": "Office", "Hub": "http://10.1.0.20:8080", "Token": "deadbeef",
+		"AgentIP": "10.2.0.14", "OS": "darwin", "Arch": "arm64", "Unit": serviceUnit, "Plist": launchdPlist,
+		"Version": version, "ReleaseBase": releaseBase,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := b.String()
+	for _, want := range []string{"Darwin", "launchctl bootstrap", "com.roon-site-bridge.plist", "shasum -a 256", "systemctl"} {
+		if !bytes.Contains([]byte(s), []byte(want)) {
+			t.Fatalf("rendered agent installer missing %q", want)
+		}
+	}
+}
+
+func TestResolveWebListen(t *testing.T) {
+	cases := []struct {
+		base, env, want string
+		wantErr         bool
+	}{
+		{"", "", ":8080", false},
+		{":9000", "", ":9000", false},
+		{"", "8090", ":8090", false},
+		{":8080", "8090", ":8090", false},
+		{"10.1.0.20:8080", "8090", "10.1.0.20:8090", false},
+		{"off", "8090", ":8090", false},
+		{":8080", ":8090", ":8090", false},
+		{":8080", "127.0.0.1:8090", "127.0.0.1:8090", false},
+		{":8080", "off", "off", false},
+		{":8080", "0", "", true},
+		{":8080", "70000", "", true},
+		{":8080", "abc", "", true},
+		{":8080", ":abc", "", true},
+	}
+	for _, tc := range cases {
+		got, err := resolveWebListen(tc.base, tc.env)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("resolveWebListen(%q, %q) = %q, want error", tc.base, tc.env, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("resolveWebListen(%q, %q) = (%q, %v), want (%q, nil)", tc.base, tc.env, got, err, tc.want)
+		}
+	}
+}
+
+func TestLoadConfigWebPortEnv(t *testing.T) {
+	raw := []byte(`{"role":"hub","core_ips":["10.1.0.15"],"web_listen":":8080"}`)
+	t.Setenv(webPortEnv, "8091")
+	cfg, err := LoadConfigBytes(raw, "test.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WebListen != ":8091" {
+		t.Fatalf("got WebListen=%q, want :8091", cfg.WebListen)
+	}
+	t.Setenv(webPortEnv, "notaport")
+	if _, err := LoadConfigBytes(raw, "test.json"); err == nil {
+		t.Fatal("expected error for invalid RSB_WEB_PORT")
 	}
 }
 

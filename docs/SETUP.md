@@ -25,8 +25,8 @@ copy and paste a few commands; every one is shown in full, along with what you s
 | **Core** | The computer running Roon Server (ROCK, Nucleus, a PC, a Mac, a NAS…). You have one. |
 | **Core's site** | The location where the Core is. |
 | **Remote site** | Every other location: the office, the holiday house… |
-| **Hub** | A small Linux box at the **Core's site**, on the same network as the Core. |
-| **Agent** | A small Linux box at **each remote site**. |
+| **Hub** | A small always-on Linux or macOS machine at the **Core's site**, on the same network as the Core. |
+| **Agent** | A small always-on Linux or macOS machine at **each remote site**. |
 | **Terminal** | A window where you type commands. On a Mac: the **Terminal** app (press ⌘-Space, type *Terminal*). On Windows: **PowerShell** (Start menu, type *PowerShell*). |
 | **IP address** | A device's address on the network, like `192.168.1.50`. |
 
@@ -90,6 +90,12 @@ You need one always-on Linux box at the **Core's site** (the hub) and one at **e
 
 **Option C: any old PC** with Debian or Ubuntu Server.
 
+**Option D: an always-awake Mac** (Apple Silicon or Intel, e.g. a Mac mini)
+
+- Works natively as either a **hub** or an **agent** (installed as a `launchd` daemon).
+- Keep the Mac awake (System Settings → Energy / Battery: prevent automatic sleeping when the display is off) and prefer wired Ethernet.
+- If macOS Application Firewall is enabled, allow `roon-site-bridge` to accept incoming connections (and allow UDP **9005** over the VPN).
+
 **For every box: give it a fixed IP address.** In your router, find the box in the list of
 connected devices and choose *reserve IP* / *fixed IP* / *DHCP reservation*. Write down each box's
 address; you'll need them.
@@ -146,7 +152,7 @@ Hub interface eth0 (192.168.1.20, network 192.168.1.0/24). Looking for Roon Core
 | `sudo: command not found` | You're already root (normal in Proxmox containers). Paste the command again **without** `sudo` at the end: `… \| sh` |
 | `curl: command not found` | Use this instead: `wget -qO- https://raw.githubusercontent.com/adresner/roon-site-bridge/main/install.sh \| sudo sh` |
 | `no Core answered` | The box isn't on the same network as the Core, or Roon Server isn't running. You can set the Core's IP later in the web admin. |
-| `something already uses port 8080` | Another program on this box uses the web admin's port. Use a box that doesn't run anything else. |
+| `something already uses port 8080` | Another program on this machine uses port 8080. Re-run with a different port, e.g. `… \| sudo RSB_WEB_PORT=8090 sh`, or set `RSB_WEB_PORT=8090` / `web_listen` in `config.json`. |
 
 ## Step 5: First look at the web admin
 
@@ -254,9 +260,15 @@ It stops the service and removes everything. A copy of your settings is kept at
 **Useful commands** (on the hub or an agent; drop `sudo` if you're root):
 
 ```
+# Linux (systemd)
 sudo /opt/roon-site-bridge/roon-site-bridge status      # hub only: sites, devices, last heard
 sudo journalctl -u roon-site-bridge -n 100 --no-pager   # the last 100 log lines
 sudo systemctl restart roon-site-bridge                 # restart it
+
+# macOS (launchd)
+sudo /opt/roon-site-bridge/roon-site-bridge status      # hub only: sites, devices, last heard
+tail -n 100 /var/log/roon-site-bridge.log               # the last 100 log lines
+sudo launchctl kickstart -k system/com.roon-site-bridge # restart it
 ```
 
 **Roon's own log** says why it ignores a device. Look for lines with the device's IP or name in

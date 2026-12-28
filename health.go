@@ -24,6 +24,10 @@ func (h *Hub) checks() []finding {
 			out = append(out, finding{"bad", "", fmt.Sprintf("Roon Core %s is not on the hub's network (%s).", c, h.lanNet),
 				"The hub must run on the same network as the Core: it hands discovery to the Core directly. Fix the Core IP in Settings, or move the hub."})
 		}
+		if c.Equal(h.lanIP) && strictLoopbackRPFilter() {
+			out = append(out, finding{"bad", "", fmt.Sprintf("Hub and Roon Core share this host (%s), and Linux rp_filter=1 drops locally delivered discovery packets.", c),
+				"Set loose/off rp_filter on this host: sudo sysctl -w net.ipv4.conf.all.rp_filter=2 net.ipv4.conf.lo.rp_filter=0"})
+		}
 	}
 	if h.cfg.StandInRange == "" {
 		for _, s := range h.sites {
@@ -36,7 +40,7 @@ func (h *Hub) checks() []finding {
 		}
 	}
 	if len(h.sites) == 0 {
-		out = append(out, finding{"info", "", "No remote sites yet.", "Add one under Sites, then run the install command on a Linux box at that site."})
+		out = append(out, finding{"info", "", "No remote sites yet.", "Add one under Sites, then run the install command on a Linux or macOS machine at that site."})
 	}
 	nets := map[string]*net.IPNet{"the hub": h.lanNet}
 	for _, s := range h.sites {
@@ -50,7 +54,7 @@ func (h *Hub) checks() []finding {
 				"Install it: Sites → " + name + " → Install / update agent. Check the agent address and that UDP " + portOf(h.cfg.TunnelListen) + " is allowed over the VPN."})
 		case !online:
 			out = append(out, finding{"bad", name, fmt.Sprintf("%s: agent offline (last heard %s).", name, fmtAgo(int(time.Since(last).Seconds()))),
-				"Check that the agent box is on and the VPN is up: systemctl status roon-site-bridge on the agent."})
+				"Check that the agent machine is awake and the VPN is up (Linux: systemctl status roon-site-bridge; macOS: sudo launchctl print system/com.roon-site-bridge)."})
 		}
 		if rej > 0 && !online {
 			out = append(out, finding{"bad", name, fmt.Sprintf("%s: %d packets failed authentication.", name, rej),
@@ -62,7 +66,7 @@ func (h *Hub) checks() []finding {
 		}
 		if online && (skew > 30*time.Second || skew < -30*time.Second) {
 			out = append(out, finding{"warn", name, fmt.Sprintf("%s: agent clock is off by %s.", name, skew.Round(time.Second)),
-				"Packets are rejected beyond 2 minutes. Enable NTP on the agent (timedatectl set-ntp true)."})
+				"Packets are rejected beyond 2 minutes. Enable automatic time sync (NTP) on the agent."})
 		}
 		if online && strings.Contains(rep.Update, "failed") {
 			out = append(out, finding{"warn", name, name + ": agent " + rep.Update + ".", "It retries every 20 minutes. Or update it by hand: Sites → " + name + " → install command."})

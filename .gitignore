@@ -8,3 +8,4 @@ config-backups/
 *.tmp
 learned-names.json
 standin-state.json
+roon-site-bridge-linux-amd64
